@@ -25,12 +25,12 @@ use smithay::{
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{ImportDma, ImportMemWl, gles::GlesRenderer, pixman::PixmanRenderer},
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
-        udev::{all_gpus, primary_gpu},
+        udev::{UdevBackend, UdevEvent, all_gpus, primary_gpu},
     },
     output::Output,
     reexports::{
         calloop::LoopHandle,
-        drm::control::{Device as _, ModeTypeFlags, connector, crtc},
+        drm::control::{Device as Control, Mode, ModeFlags, ModeTypeFlags, connector, crtc},
         input::Libinput,
         rustix::fs::OFlags,
     },
@@ -38,7 +38,9 @@ use smithay::{
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
 
-use super::Backend;
+use porthole_ipc::{Display, Monitor};
+
+use super::{Backend, Shown};
 use crate::{
     render::{BACK, Pictures},
     state::Porthole,
@@ -47,48 +49,151 @@ use crate::{
 type Gl = DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>;
 type Soft = DrmCompositor<DumbAllocator, DrmDeviceFd, (), DrmDeviceFd>;
 
+/// What draws. The second part is gone while the screen changes.
 enum Kind {
-    Gl(Box<GlesRenderer>, Box<Gl>),
-    Soft(Box<PixmanRenderer>, Box<Soft>),
+    Gl(Box<GlesRenderer>, Option<Box<Gl>>),
+    Soft(Box<PixmanRenderer>, Option<Box<Soft>>),
 }
 
 struct Screen {
     kind: Kind,
     drm: DrmDevice,
+    gbm: GbmDevice<DrmDeviceFd>,
+    fd: DrmDeviceFd,
+    output: Output,
+    /// Which monitor is in use, and how.
+    now: (connector::Handle, Mode),
+    /// It was unplugged, or never drawn to.
+    lost: bool,
     active: bool,
 }
 
 struct Drm {
     screen: Rc<RefCell<Screen>>,
+    session: LibSeatSession,
     pics: Pictures,
 }
 
 type Start = Box<dyn FnOnce(&mut Porthole) -> Result<()>>;
 
-fn device(seat: &str) -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os("PORTHOLE_DRM_DEVICE") {
-        return Ok(p.into());
-    }
-    let first = primary_gpu(seat).ok().flatten();
-    first.or_else(|| all_gpus(seat).ok()?.into_iter().next()).ok_or_else(|| anyhow!("this PC has no graphics device"))
+/// Everything that is plugged in to a graphics card.
+fn plugged(card: &impl Control) -> Result<Vec<connector::Info>> {
+    let all = card.resource_handles()?.connectors().iter().filter_map(|c| card.get_connector(*c, true).ok()).collect::<Vec<_>>();
+    Ok(all.into_iter().filter(|c| c.state() == connector::State::Connected && !c.modes().is_empty()).collect())
 }
 
-/// The first screen that is plugged in, and something to drive it with.
-fn screen(drm: &DrmDevice) -> Result<(connector::Info, crtc::Handle)> {
-    let all = drm.resource_handles()?;
-    for c in all.connectors() {
-        let c = drm.get_connector(*c, true)?;
-        if c.state() != connector::State::Connected || c.modes().is_empty() {
-            continue;
-        }
-        for e in c.encoders() {
-            let Ok(e) = drm.get_encoder(*e) else { continue };
-            if let Some(crtc) = all.filter_crtcs(e.possible_crtcs()).first() {
-                return Ok((c, *crtc));
+/// Opens the card that a screen is plugged in to. A PC may have a second one without any.
+fn card(session: &mut LibSeatSession) -> Result<(PathBuf, DrmDeviceFd)> {
+    let seat = session.seat();
+    let mut all: Vec<PathBuf> = match std::env::var_os("PORTHOLE_DRM_DEVICE") {
+        Some(p) => vec![p.into()],
+        None => primary_gpu(&seat).ok().flatten().into_iter().chain(all_gpus(&seat).unwrap_or_default()).collect(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|p| seen.insert(p.clone()));
+    if all.is_empty() {
+        bail!("this PC has no graphics device");
+    }
+    for path in all {
+        let fd = match session.open(&path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK) {
+            Ok(fd) => DrmDeviceFd::new(DeviceFd::from(fd)),
+            Err(e) => {
+                tracing::warn!("{}: {e}", path.display());
+                continue;
             }
+        };
+        match plugged(&fd) {
+            Ok(p) if !p.is_empty() => return Ok((path, fd)),
+            Ok(_) => tracing::info!("nothing is plugged in to {}", path.display()),
+            Err(e) => tracing::warn!("{}: {e:#}", path.display()),
         }
     }
     bail!("no screen is plugged in")
+}
+
+fn id(c: &connector::Info) -> String {
+    format!("{}-{}", c.interface().as_str(), c.interface_id())
+}
+
+fn mode(m: &Mode) -> porthole_ipc::Mode {
+    let o = smithay::output::Mode::from(*m);
+    porthole_ipc::Mode { w: o.size.w as u32, h: o.size.h as u32, rate: o.refresh as u32 }
+}
+
+fn monitor(card: &impl Control, c: &connector::Info) -> Monitor {
+    let mut modes: Vec<_> = c.modes().iter().filter(|m| !m.flags().contains(ModeFlags::INTERLACE)).map(mode).collect();
+    modes.sort_by_key(|m| std::cmp::Reverse((m.w * m.h, m.w, m.rate)));
+    modes.dedup();
+    let name = edid(card, c).as_deref().and_then(model).unwrap_or_else(|| id(c));
+    Monitor { id: id(c), name, modes }
+}
+
+/// What a monitor says about itself.
+fn edid(card: &impl Control, c: &connector::Info) -> Option<Vec<u8>> {
+    let all = card.get_properties(c.handle()).ok()?;
+    let (keys, values) = all.as_props_and_values();
+    let i = keys.iter().position(|k| card.get_property(*k).is_ok_and(|p| p.name().to_bytes() == b"EDID"))?;
+    card.get_property_blob(values[i]).ok()
+}
+
+/// The name in it, if it has one.
+fn model(edid: &[u8]) -> Option<String> {
+    let d = edid.get(54..126)?.chunks_exact(18).find(|d| d[..5] == [0, 0, 0, 0xfc, 0])?;
+    let name = String::from_utf8_lossy(&d[5..]).lines().next()?.trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The mode that was chosen, or the one the monitor likes best.
+fn pick(c: &connector::Info, want: &Display) -> Mode {
+    let chosen = want.mode.and_then(|w| c.modes().iter().find(|m| mode(m) == w));
+    *chosen.or_else(|| c.modes().iter().find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))).unwrap_or(&c.modes()[0])
+}
+
+impl Screen {
+    /// Starts to draw on this monitor, in this mode.
+    fn attach(&mut self, c: &connector::Info, m: Mode) -> Result<()> {
+        // The old one has to let go of the hardware first.
+        match &mut self.kind {
+            Kind::Gl(_, x) => drop(x.take()),
+            Kind::Soft(_, x) => drop(x.take()),
+        }
+        self.lost = true;
+        self.output.change_current_state(Some(m.into()), None, None, None);
+        let all = self.drm.resource_handles()?;
+        let mut crtcs = c.encoders().iter().filter_map(|e| self.drm.get_encoder(*e).ok()).flat_map(|e| all.filter_crtcs(e.possible_crtcs())).collect::<Vec<crtc::Handle>>();
+        crtcs.dedup();
+        let mut last = anyhow!("nothing can drive {}", id(c));
+        for crtc in crtcs {
+            match self.attach_to(crtc, c, m) {
+                Ok(()) => {
+                    (self.now, self.lost) = ((c.handle(), m), false);
+                    return Ok(());
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn attach_to(&mut self, crtc: crtc::Handle, c: &connector::Info, m: Mode) -> Result<()> {
+        let surface = self.drm.create_surface(crtc, m, &[c.handle()])?;
+        let cursor = self.drm.cursor_size();
+        let formats = [Fourcc::Xrgb8888, Fourcc::Argb8888];
+        let (gbm, fd) = (self.gbm.clone(), self.fd.clone());
+        match &mut self.kind {
+            Kind::Gl(r, x) => {
+                let alloc = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
+                let export = GbmFramebufferExporter::new(gbm.clone(), DrmNode::from_file(&fd).ok());
+                let have = r.egl_context().dmabuf_render_formats().clone();
+                *x = Some(Box::new(DrmCompositor::new(&self.output, surface, None, alloc, export, formats, have, cursor, Some(gbm))?));
+            }
+            Kind::Soft(_, x) => {
+                let have = formats.map(|code| smithay::backend::allocator::Format { code, modifier: Modifier::Linear });
+                *x = Some(Box::new(DrmCompositor::new(&self.output, surface, None, DumbAllocator::new(fd.clone()), fd, formats, have, cursor, Some(gbm))?));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn gl(gbm: &GbmDevice<DrmDeviceFd>) -> Result<GlesRenderer> {
@@ -102,50 +207,39 @@ fn gl(gbm: &GbmDevice<DrmDeviceFd>) -> Result<GlesRenderer> {
 pub fn new(handle: &LoopHandle<'static, Porthole>) -> Result<(Box<dyn Backend>, Output, Start)> {
     let (mut session, notifier) = LibSeatSession::new().context("no seat, is seatd or logind running?")?;
     let seat = session.seat();
-    let path = device(&seat)?;
-    let fd = session.open(&path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK)?;
-    let fd = DrmDeviceFd::new(DeviceFd::from(fd));
-    let (mut drm, vblanks) = DrmDevice::new(fd.clone(), true)?;
+    let (path, fd) = card(&mut session)?;
+    let (drm, vblanks) = DrmDevice::new(fd.clone(), true)?;
     let gbm = GbmDevice::new(fd.clone()).context("no GBM")?;
-    let (connector, crtc) = screen(&drm)?;
-    let mode = connector.modes().iter().find(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED)).unwrap_or(&connector.modes()[0]);
-    let refresh = (mode.vrefresh().max(1) * 1000) as i32;
-    let frame = Duration::from_secs_f64(1000.0 / refresh as f64);
-    let (w, h) = mode.size();
-    let mm = connector.size().unwrap_or((0, 0));
-    let name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
-    let output = super::output((w as u32, h as u32), &name, (mm.0 as i32, mm.1 as i32), refresh);
-    let surface = drm.create_surface(crtc, *mode, &[connector.handle()])?;
-    let cursor = drm.cursor_size();
-    let formats = [Fourcc::Xrgb8888, Fourcc::Argb8888];
+    let first = plugged(&drm)?.into_iter().next().context("no screen is plugged in")?;
+    let m = pick(&first, &Display::default());
+    let at = mode(&m);
+    let mm = first.size().unwrap_or((0, 0));
+    let output = super::output((at.w, at.h), &id(&first), (mm.0 as i32, mm.1 as i32), at.rate as i32);
     let kind = match gl(&gbm) {
-        Ok(r) => {
-            let alloc = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
-            let node = DrmNode::from_file(&fd).ok();
-            let export = GbmFramebufferExporter::new(gbm.clone(), node);
-            let have = r.egl_context().dmabuf_render_formats().clone();
-            let c = DrmCompositor::new(&output, surface, None, alloc, export, formats, have, cursor, Some(gbm))?;
-            Kind::Gl(Box::new(r), Box::new(c))
-        }
+        Ok(r) => Kind::Gl(Box::new(r), None),
         Err(e) => {
             tracing::info!("drawing without a GPU: {e:#}");
-            let have = formats.map(|code| smithay::backend::allocator::Format { code, modifier: Modifier::Linear });
-            let c = DrmCompositor::new(&output, surface, None, DumbAllocator::new(fd.clone()), fd.clone(), formats, have, cursor, Some(gbm))?;
-            Kind::Soft(Box::new(PixmanRenderer::new()?), Box::new(c))
+            Kind::Soft(Box::new(PixmanRenderer::new()?), None)
         }
     };
-    tracing::info!("{name} at {w}x{h}, {} Hz, on {}", refresh / 1000, path.display());
-    let screen = Rc::new(RefCell::new(Screen { kind, drm, active: true }));
+    let mut s = Screen { kind, drm, gbm, fd: fd.clone(), output: output.clone(), now: (first.handle(), m), lost: true, active: true };
+    s.attach(&first, m)?;
+    tracing::info!("{} at {}x{}, {:.2} Hz, on {}", id(&first), at.w, at.h, at.rate as f32 / 1000.0, path.display());
+    let screen = Rc::new(RefCell::new(s));
 
     let s = screen.clone();
     let mut last = Instant::now();
     handle
         .insert_source(vblanks, move |e, _, p| match e {
             DrmEvent::VBlank(_) => {
-                let r = match &mut s.borrow_mut().kind {
-                    Kind::Gl(_, c) => c.frame_submitted().map(drop).map_err(|e| e.to_string()),
-                    Kind::Soft(_, c) => c.frame_submitted().map(drop).map_err(|e| e.to_string()),
+                let mut s = s.borrow_mut();
+                let frame = Duration::from_secs_f64(1000.0 / mode(&s.now.1).rate.max(1000) as f64);
+                let r = match &mut s.kind {
+                    Kind::Gl(_, Some(c)) => c.frame_submitted().map(drop).map_err(|e| e.to_string()),
+                    Kind::Soft(_, Some(c)) => c.frame_submitted().map(drop).map_err(|e| e.to_string()),
+                    _ => return,
                 };
+                drop(s);
                 if let Err(e) = r {
                     tracing::warn!("a frame was lost: {e}");
                 }
@@ -185,8 +279,9 @@ pub fn new(handle: &LoopHandle<'static, Porthole>) -> Result<(Box<dyn Backend>, 
                         tracing::error!("the screen didn't come back: {e}");
                     }
                     let r = match &mut s.kind {
-                        Kind::Gl(_, c) => c.reset_state(),
-                        Kind::Soft(_, c) => c.reset_state(),
+                        Kind::Gl(_, Some(c)) => c.reset_state(),
+                        Kind::Soft(_, Some(c)) => c.reset_state(),
+                        _ => Ok(()),
                     };
                     if let Err(e) = r {
                         tracing::warn!("{e}");
@@ -194,25 +289,34 @@ pub fn new(handle: &LoopHandle<'static, Porthole>) -> Result<(Box<dyn Backend>, 
                     s.active = true;
                     p.dirty = true;
                     p.busy = false;
+                    drop(s);
+                    // Something may have been plugged in meanwhile.
+                    p.look();
                 }
+            }
+        })
+        .map_err(|e| e.error)?;
+
+    let watch = UdevBackend::new(&seat).context("no udev")?;
+    handle
+        .insert_source(watch, |e, _, p| {
+            if let UdevEvent::Changed { .. } = e {
+                p.look();
             }
         })
         .map_err(|e| e.error)?;
 
     let s = screen.clone();
     let start: Start = Box::new(move |p| {
-        // Held as long as the devices are.
-        let _ = &session;
         if let Kind::Gl(r, _) = &s.borrow().kind {
             p.wl.shm.update_formats(r.shm_formats());
             let node = DrmNode::from_file(&fd)?;
             let feedback = DmabufFeedbackBuilder::new(node.dev_id(), r.dmabuf_formats()).build()?;
             p.wl.dmabuf.create_global_with_default_feedback::<Porthole>(&p.display, &feedback);
         }
-        Box::leak(Box::new(session));
         Ok(())
     });
-    Ok((Box::new(Drm { screen, pics: Pictures::default() }), output, start))
+    Ok((Box::new(Drm { screen: screen.clone(), session, pics: Pictures::default() }), output, start))
 }
 
 impl Backend for Drm {
@@ -238,10 +342,46 @@ impl Backend for Drm {
             }};
         }
         match &mut s.kind {
-            Kind::Gl(r, c) => draw!(r, c),
-            Kind::Soft(r, c) => draw!(r, c),
+            Kind::Gl(r, Some(c)) => draw!(r, c),
+            Kind::Soft(r, Some(c)) => draw!(r, c),
+            _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn show(&mut self, want: &Display) -> Result<Option<Shown>> {
+        let mut s = self.screen.borrow_mut();
+        if !s.active {
+            return Ok(None);
+        }
+        let all = plugged(&s.drm)?;
+        let current = all.iter().find(|c| c.handle() == s.now.0);
+        if current.is_none() {
+            s.lost = true;
+        }
+        let Some(c) = all.iter().find(|c| want.monitor == Some(id(c))).or(current).or(all.first()) else {
+            tracing::info!("every screen was unplugged");
+            return Ok(None);
+        };
+        let m = pick(c, want);
+        if s.lost || s.now != (c.handle(), m) {
+            let before = s.now;
+            if let Err(e) = s.attach(c, m) {
+                // Better the old picture than none.
+                if let Some(old) = all.iter().find(|c| c.handle() == before.0) {
+                    s.attach(old, before.1).context("the mode before doesn't work any more either")?;
+                }
+                return Err(e);
+            }
+        }
+        let monitors = all.iter().map(|c| monitor(&s.drm, c)).collect();
+        Ok(Some(Shown { all: monitors, monitor: id(c), mode: mode(&m), mm: c.size().map_or(0, |s| s.0) }))
+    }
+
+    fn switch(&mut self, vt: i32) {
+        if let Err(e) = self.session.change_vt(vt) {
+            tracing::warn!("no terminal {vt}: {e}");
+        }
     }
 
     fn import(&mut self, b: &Dmabuf) -> bool {
@@ -249,5 +389,17 @@ impl Backend for Drm {
             Kind::Gl(r, _) => r.import_dmabuf(b, None).is_ok(),
             Kind::Soft(..) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_of_monitors() {
+        let mut e = vec![0; 128];
+        assert_eq!(super::model(&e), None);
+        e[72..90].copy_from_slice(b"\0\0\0\xfc\0DELL U2720Q\n ");
+        assert_eq!(super::model(&e).as_deref(), Some("DELL U2720Q"));
+        assert_eq!(super::model(&e[..100]), None);
     }
 }

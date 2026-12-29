@@ -99,6 +99,41 @@ pub enum FromSession {
     CloseLocal { local: u64 },
     /// The server is slow to answer. Shows a small sign, and nothing else changes.
     Stalled(bool),
+    /// How to use the monitors. Answered by [`Event::Monitors`].
+    Display(Display),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Monitor {
+    /// The socket it is plugged in to, such as `DP-1`.
+    pub id: String,
+    pub name: String,
+    /// Largest and fastest first.
+    pub modes: Vec<Mode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Mode {
+    pub w: u32,
+    pub h: u32,
+    /// Thousandths of a hertz.
+    pub rate: u32,
+}
+
+/// What is on the screen now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Look {
+    pub monitor: String,
+    pub mode: Mode,
+    pub scale: f32,
+}
+
+/// What was chosen. Porthole decides about what is `None`, and about what can't be done.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Display {
+    pub monitor: Option<String>,
+    pub mode: Option<Mode>,
+    pub scale: Option<f32>,
 }
 
 /// What this screen shows.
@@ -163,6 +198,17 @@ pub enum Event {
     NextSpace { back: bool },
     /// The desk is frozen now, and this was the last frame before it.
     Frozen,
+    /// What is plugged in and what is in use, at first and after every change.
+    Monitors { all: Vec<Monitor>, look: Look },
+    /// A key for the volume.
+    Volume(Volume),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Volume {
+    Up,
+    Down,
+    Mute,
 }
 
 // ---- Surfaces -------------------------------------------------------------------------------------------------------

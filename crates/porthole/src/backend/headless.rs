@@ -12,7 +12,9 @@ use smithay::{
     reexports::pixman::Image,
 };
 
-use super::{Backend, FRAME};
+use porthole_ipc::{Display, Mode, Monitor};
+
+use super::{Backend, FRAME, Shown};
 use crate::{
     render::{BACK, Pictures},
     state::Porthole,
@@ -24,13 +26,17 @@ pub struct Headless {
     damage: OutputDamageTracker,
     pics: Pictures,
     last: Instant,
+    output: Output,
+    modes: Vec<Mode>,
 }
 
 pub fn new(w: u32, h: u32) -> Result<(Headless, Output)> {
     let output = super::output((w, h), "headless", (0, 0), 60_000);
     let mut renderer = PixmanRenderer::new()?;
     let image = renderer.create_buffer(Fourcc::Xrgb8888, (w as i32, h as i32).into())?;
-    Ok((Headless { renderer, image, damage: OutputDamageTracker::from_output(&output), pics: Pictures::default(), last: Instant::now() }, output))
+    // Something to choose from, for tests.
+    let modes = vec![Mode { w, h, rate: 60_000 }, Mode { w: 1024, h: 640, rate: 75_000 }];
+    Ok((Headless { renderer, image, damage: OutputDamageTracker::from_output(&output), pics: Pictures::default(), last: Instant::now(), output: output.clone(), modes }, output))
 }
 
 impl Backend for Headless {
@@ -47,5 +53,17 @@ impl Backend for Headless {
         self.last = now + next;
         p.later(next);
         Ok(true)
+    }
+
+    fn show(&mut self, want: &Display) -> Result<Option<Shown>> {
+        let mode = want.mode.filter(|m| self.modes.contains(m)).unwrap_or(self.modes[0]);
+        let size = (mode.w as i32, mode.h as i32);
+        if self.output.current_mode().is_none_or(|m| m.size != size.into()) {
+            self.image = self.renderer.create_buffer(Fourcc::Xrgb8888, size.into())?;
+            self.output.change_current_state(Some(smithay::output::Mode { size: size.into(), refresh: mode.rate as i32 }), None, None, None);
+            self.damage = OutputDamageTracker::from_output(&self.output);
+        }
+        let monitor = Monitor { id: "TEST-1".into(), name: "Headless".into(), modes: self.modes.clone() };
+        Ok(Some(Shown { all: vec![monitor], monitor: "TEST-1".into(), mode, mm: 0 }))
     }
 }

@@ -28,7 +28,7 @@ cargo install --locked --git https://github.com/GAMER-H2/porthole porthole
 | `porthole --drm` | Use the screen and input devices of this PC |
 | `porthole --nested` | Open a window on a running desktop (untested) |
 | `porthole --headless 1280x720` | Draw without a screen, for tests |
-| `porthole --scale 2` | For screens with small pixels |
+| `porthole --scale 1.5` | Size of everything. Otherwise it follows from the size of the screen |
 
 | Key | What it does |
 | --- | --- |
@@ -36,6 +36,8 @@ cargo install --locked --git https://github.com/GAMER-H2/porthole porthole
 | Super + ← → | Next space |
 | Alt + Tab | Next window |
 | Alt + F4 | Close the window |
+| Volume keys | Passed on to Hotdesk |
+| Ctrl + Alt + F1 to F12 | Another console |
 
 ## Good to know
 
@@ -43,8 +45,10 @@ cargo install --locked --git https://github.com/GAMER-H2/porthole porthole
 - A window that covers the screen is handed to the display hardware without a copy, if the
   hardware can. This hasn't been tried on a real graphics card.
 - X11 apps work through [xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite).
-- Not there yet: more than one screen, screens plugged in later, variable refresh rate,
-  explicit sync, touch, and screen sharing.
+- It uses one screen at a time. When that is unplugged, it goes on with another.
+- The keyboard layout comes from the `XKB_DEFAULT_*` variables.
+- Not there yet: a desktop across several screens, variable refresh rate, explicit sync,
+  touch, and screen sharing.
 - `ui-host` programs talk to it over a private socket with shared memory. The messages are in
   [crates/ipc](crates/ipc/src/lib.rs).
 

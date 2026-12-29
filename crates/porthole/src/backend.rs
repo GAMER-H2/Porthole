@@ -31,6 +31,8 @@ use smithay::{
     utils::{Buffer, Rectangle, Size, Transform},
 };
 
+use porthole_ipc::{Display as Choice, Event, Look, Monitor};
+
 use crate::{
     Options,
     desk::Desk,
@@ -49,6 +51,32 @@ pub trait Backend {
     fn import(&mut self, _: &Dmabuf) -> bool {
         false
     }
+
+    /// Uses the monitor and the mode that were chosen, or the best there is. `None` if it can't choose.
+    fn show(&mut self, _: &Choice) -> Result<Option<Shown>> {
+        Ok(None)
+    }
+
+    /// Goes to another virtual terminal.
+    fn switch(&mut self, _: i32) {}
+}
+
+pub struct Shown {
+    pub all: Vec<Monitor>,
+    pub monitor: String,
+    pub mode: porthole_ipc::Mode,
+    /// Width in millimetres, 0 if unknown.
+    pub mm: u32,
+}
+
+/// Pixels per unit that make text readable, in quarters.
+fn readable(pixels: u32, mm: u32) -> f32 {
+    let per_inch = pixels as f32 / (mm as f32 / 25.4);
+    // Projectors and some televisions make up their size.
+    if !(40.0..400.0).contains(&per_inch) {
+        return 1.0;
+    }
+    ((per_inch / 110.0 * 4.0).round() / 4.0).clamp(1.0, 3.0)
 }
 
 const FRAME: Duration = Duration::from_micros(16_667);
@@ -86,7 +114,7 @@ pub fn run(o: Options) -> Result<()> {
         wl: Wayland::new(display, &handle, out)?,
         handle,
         display: dh,
-        desk: Desk::new((size.w as u32, size.h as u32), o.scale),
+        desk: Desk::new((size.w as u32, size.h as u32), o.scale.unwrap_or(1.0)),
         server,
         surfaces: BTreeMap::new(),
         locals: BTreeMap::new(),
@@ -119,10 +147,14 @@ pub fn run(o: Options) -> Result<()> {
         busy: false,
         stopping: false,
         backend: Some(backend),
+        choice: Choice::default(),
+        scale: o.scale,
+        monitors: None,
         stepped: now,
         start: now,
     };
     start(&mut p)?;
+    p.look();
     tracing::info!("ready at {}x{} on {}", size.w, size.h, o.socket.display());
     let mut wait = None;
     while !p.stopping {
@@ -140,6 +172,40 @@ pub fn run(o: Options) -> Result<()> {
 }
 
 impl Porthole {
+    /// Makes the screen what was chosen, as far as what is plugged in allows it.
+    pub fn look(&mut self) {
+        let Some(mut b) = self.backend.take() else { return };
+        let r = b.show(&self.choice);
+        self.backend = Some(b);
+        // A frame that was on its way to the old mode never arrives.
+        (self.busy, self.dirty) = (false, true);
+        let s = match r {
+            Ok(Some(s)) => s,
+            Ok(None) => return,
+            Err(e) => return tracing::error!("the screen stays as it is: {e:#}"),
+        };
+        let scale = self.choice.scale.or(self.scale).unwrap_or_else(|| readable(s.mode.w, s.mm)).clamp(0.5, 4.0);
+        let size = (s.mode.w as f32, s.mode.h as f32);
+        if (self.desk.screen, self.desk.scale) != (size, scale) {
+            tracing::info!("{} at {}x{}, {:.2} Hz, {scale} pixels per unit", s.monitor, s.mode.w, s.mode.h, s.mode.rate as f32 / 1000.0);
+            self.desk.scale = scale;
+            (self.at.0, self.at.1) = (self.at.0.min(size.0 as f64 - 1.0), self.at.1.min(size.1 as f64 - 1.0));
+            self.drag = None;
+            self.resized(s.mode.w, s.mode.h);
+        }
+        let now = Some((s.all, Look { monitor: s.monitor, mode: s.mode, scale }));
+        if self.monitors != now {
+            self.monitors = now;
+            self.tell_monitors();
+        }
+    }
+
+    pub fn tell_monitors(&mut self) {
+        if let Some((all, look)) = self.monitors.clone() {
+            self.tell(Event::Monitors { all, look });
+        }
+    }
+
     fn next_frame(&mut self) {
         let now = Instant::now();
         let dt = (now - self.stepped).as_secs_f32().min(0.05);
@@ -216,5 +282,18 @@ impl Porthole {
         let Some(size) = tiny_skia::IntSize::from_wh(w as u32, h as u32) else { anyhow::bail!("no size") };
         tiny_skia::Pixmap::from_vec(data, size).ok_or_else(|| anyhow::anyhow!("a picture of another size"))?.save_png(path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::readable;
+
+    #[test]
+    fn text_is_readable() {
+        // A 24 inch and a 27 inch office screen, a 4K one, a small laptop, a television and a liar.
+        for (w, mm, k) in [(1920, 531, 1.0), (2560, 597, 1.0), (3840, 597, 1.5), (2560, 286, 2.0), (3840, 1210, 1.0), (1920, 16, 1.0), (1280, 0, 1.0)] {
+            assert_eq!(readable(w, mm), k, "{w} pixels on {mm} mm");
+        }
     }
 }

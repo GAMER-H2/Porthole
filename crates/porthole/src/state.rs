@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use porthole_ipc::{Cursor, Event, FromSession, Info, Rect, State, Target, ToSession, ToSurface, ToTest, WinKind};
+use porthole_ipc::{Cursor, Display, Event, FromSession, Info, Look, Monitor, Rect, State, Target, ToSession, ToSurface, ToTest, WinKind};
 use smithay::{
     backend::renderer::element::{Id, memory::MemoryRenderBuffer},
     backend::renderer::utils::CommitCounter,
@@ -136,6 +136,12 @@ pub struct Porthole {
     pub busy: bool,
     pub stopping: bool,
     pub backend: Option<Box<dyn Backend>>,
+    /// How the session wants the monitors to be used.
+    pub choice: Display,
+    /// From the command line, unless the session says otherwise.
+    pub scale: Option<f32>,
+    /// `None` where there is nothing to choose.
+    pub monitors: Option<(Vec<Monitor>, Look)>,
     pub stepped: Instant,
     pub start: Instant,
 }
@@ -173,6 +179,10 @@ impl Porthole {
             FromSession::Listen { run, path } => self.listen(run, &path),
             FromSession::Unlisten { run } => self.unlisten(run),
             FromSession::Stalled(on) => self.stalled = on,
+            FromSession::Display(d) => {
+                self.choice = d;
+                self.look();
+            }
             FromSession::CloseLocal { local } => {
                 if let Some(t) = self.locals.get(&local).and_then(|l| l.window.toplevel()) {
                     t.send_close();
@@ -185,6 +195,7 @@ impl Porthole {
     pub fn session_joined(&mut self) {
         let (w, h) = self.desk.room();
         self.tell(Event::Screen { w, h });
+        self.tell_monitors();
         for (local, l) in self.locals.iter().filter(|l| l.1.open).map(|(k, l)| (*k, (l.run, l.title.clone(), size(&l.window, l.decorated)))).collect::<Vec<_>>() {
             self.tell(Event::Opened { run: l.0, local, title: l.1, size: l.2 });
         }

@@ -93,7 +93,11 @@ impl Wayland {
         let dh = display.handle();
         let mut seats = SeatState::new();
         let mut seat = seats.new_wl_seat(&dh, "seat0");
-        seat.add_keyboard(Default::default(), 400, 30)?;
+        // The layout comes from `XKB_DEFAULT_LAYOUT` and its like. A bad one is no reason to have no keyboard.
+        if let Err(e) = seat.add_keyboard(Default::default(), 400, 30) {
+            tracing::warn!("this keyboard layout can't be used: {e}");
+            seat.add_keyboard(smithay::input::keyboard::XkbConfig { layout: "us", ..Default::default() }, 400, 30)?;
+        }
         seat.add_pointer();
         output.create_global::<Porthole>(&dh);
         // These live as long as the display.

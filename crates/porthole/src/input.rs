@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use porthole_ipc::{Button, Cursor, Event, Pointer, Rect, State, Target, ToSurface, WinKind};
+use porthole_ipc::{Button, Cursor, Event, Pointer, Rect, State, Target, ToSurface, Volume, WinKind};
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event as _, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent,
@@ -50,6 +50,9 @@ enum Act {
     Close,
     Next,
     Space { back: bool },
+    Volume(Volume),
+    /// Another virtual terminal.
+    Terminal(i32),
 }
 
 impl Porthole {
@@ -505,12 +508,19 @@ impl Porthole {
             let raw = h.raw_latin_sym_or_raw_current_sym().unwrap_or(sym);
             let is_super = matches!(raw, Keysym::Super_L | Keysym::Super_R);
             let alone = std::mem::replace(&mut p.super_alone, is_super && down);
+            // Always works, because it is the way out when nothing else does.
+            if down && (Keysym::XF86_Switch_VT_1.raw()..=Keysym::XF86_Switch_VT_12.raw()).contains(&sym.raw()) {
+                return FilterResult::Intercept(Act::Terminal((sym.raw() - Keysym::XF86_Switch_VT_1.raw()) as i32 + 1));
+            }
             if p.frozen.is_none() {
                 match raw {
                     _ if is_super && !down && alone => return FilterResult::Intercept(Act::Launcher),
                     _ if !down => {}
                     Keysym::Left if m.logo => return FilterResult::Intercept(Act::Space { back: true }),
                     Keysym::Right if m.logo => return FilterResult::Intercept(Act::Space { back: false }),
+                    Keysym::XF86_AudioRaiseVolume => return FilterResult::Intercept(Act::Volume(Volume::Up)),
+                    Keysym::XF86_AudioLowerVolume => return FilterResult::Intercept(Act::Volume(Volume::Down)),
+                    Keysym::XF86_AudioMute => return FilterResult::Intercept(Act::Volume(Volume::Mute)),
                     Keysym::F4 if m.alt => return FilterResult::Intercept(Act::Close),
                     Keysym::Tab if m.alt => return FilterResult::Intercept(Act::Next),
                     _ => {}
@@ -562,6 +572,14 @@ impl Porthole {
                 }
             }
             Some(Act::Space { back }) => drop(self.tell(Event::NextSpace { back })),
+            Some(Act::Volume(v)) => {
+                self.tell(Event::Volume(v));
+            }
+            Some(Act::Terminal(n)) => {
+                if let Some(b) = &mut self.backend {
+                    b.switch(n);
+                }
+            }
             Some(Act::Ignore) | None => {}
         }
     }
