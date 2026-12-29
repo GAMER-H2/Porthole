@@ -1,0 +1,23 @@
+[package]
+name = "porthole"
+description = "The Wayland compositor of Hotdesk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1"
+fontdb = "0.23"
+porthole-ipc = { path = "../ipc" }
+serde = "1"
+rustix = { version = "1", features = ["pipe", "fs"] }
+tiny-skia = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dependencies.smithay]
+version = "0.7.1"
+default-features = false
+features = ["backend_drm", "backend_gbm", "backend_egl", "backend_libinput", "backend_udev", "backend_session_libseat", "backend_winit", "renderer_gl", "renderer_pixman", "wayland_frontend", "desktop", "use_system_lib"]

@@ -1,0 +1,13 @@
+[package]
+name = "porthole-ipc"
+description = "How a session and its interface hosts talk to the Porthole compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+postcard = { version = "1.1", features = ["use-std"] }
+rustix = { version = "1", features = ["net", "fs", "mm", "event"] }
+serde = { version = "1", features = ["derive"] }
