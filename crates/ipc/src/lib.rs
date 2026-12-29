@@ -97,6 +97,8 @@ pub enum FromSession {
     Unlisten { run: u64 },
     /// Asks a Wayland window to close.
     CloseLocal { local: u64 },
+    /// The server is slow to answer. Shows a small sign, and nothing else changes.
+    Stalled(bool),
 }
 
 /// What this screen shows.

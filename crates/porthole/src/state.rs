@@ -106,6 +106,8 @@ pub struct Porthole {
     pub focus: Option<Focus>,
     pub launcher: bool,
     pub frozen: Option<String>,
+    /// The server takes long to answer.
+    pub stalled: bool,
     /// Tell the session once a frozen frame is on the screen.
     pub tell_frozen: bool,
     pub at: (f64, f64),
@@ -168,6 +170,7 @@ impl Porthole {
             FromSession::Freeze(why) => self.freeze(why),
             FromSession::Listen { run, path } => self.listen(run, &path),
             FromSession::Unlisten { run } => self.unlisten(run),
+            FromSession::Stalled(on) => self.stalled = on,
             FromSession::CloseLocal { local } => {
                 if let Some(t) = self.locals.get(&local).and_then(|l| l.window.toplevel()) {
                     t.send_close();
@@ -347,7 +350,7 @@ impl Porthole {
     /// Brings a window to the front and gives it the keyboard.
     pub fn raise(&mut self, id: u64) {
         let top = self.desk.top();
-        if self.desk.get(id).is_some_and(|w| w.z < top || w.state == State::Minimized) {
+        if self.focus != Some(Focus::Window(id)) || self.desk.get(id).is_some_and(|w| w.z < top || w.state == State::Minimized) {
             let serial = self.tell(Event::Raise { window: id });
             self.desk.change(id, serial, |w| {
                 w.z = top + 1;

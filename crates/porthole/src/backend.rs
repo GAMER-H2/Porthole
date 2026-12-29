@@ -95,6 +95,7 @@ pub fn run(o: Options) -> Result<()> {
         focus: None,
         launcher: false,
         // Nothing can be used before a session says so.
+        stalled: false,
         frozen: Some("Starting…".into()),
         tell_frozen: false,
         at: (size.w as f64 / 2.0, size.h as f64 / 2.0),

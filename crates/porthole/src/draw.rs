@@ -90,6 +90,16 @@ impl Draw {
         Self { fonts }
     }
 
+    /// A line of text on a dark ground, for the top of the screen.
+    pub fn sign(&self, s: &str, k: f32) -> Option<Pixmap> {
+        let (px, h) = (13.0 * k, (34.0 * k).round());
+        let w = (self.text(None, s, 0.0, 0.0, px, 900.0 * k, FG) + 32.0 * k).round();
+        let mut p = Pixmap::new(w as u32, h as u32)?;
+        p.fill_path(&rounded(Rect::new(0.0, 0.0, w, h), 10.0 * k)?, &fill(BAR_ON), FillRule::Winding, tiny_skia::Transform::identity(), None);
+        self.text(Some(&mut p), s, 16.0 * k, h / 2.0, px, w, FG);
+        Some(p)
+    }
+
     /// Writes one line. `x` is its left side and `y` its middle. Returns its width.
     fn text(&self, to: Option<&mut Pixmap>, s: &str, x: f32, y: f32, px: f32, max: f32, c: [u8; 3]) -> f32 {
         let Some(first) = self.fonts.first() else { return 0.0 };

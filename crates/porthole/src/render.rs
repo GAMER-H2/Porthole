@@ -43,6 +43,7 @@ pub const BACK: Color32F = Color32F::new(0.12, 0.10, 0.14, 1.0);
 pub struct Pictures {
     cursors: Vec<(Cursor, u32, MemoryRenderBuffer, (i32, i32))>,
     backdrop: Option<(u32, u32, MemoryRenderBuffer)>,
+    sign: Option<(String, u32, f32, MemoryRenderBuffer)>,
 }
 
 fn physical(r: Rect) -> Rectangle<i32, Physical> {
@@ -93,6 +94,21 @@ impl Porthole {
         let mut out = vec![];
         if with_cursor {
             self.cursor_elements(r, pics, &mut out);
+        }
+        // The recovery tools say more, but this also works without them.
+        let text = match &self.frozen {
+            Some(t) if self.surface(Target::Recovery).is_none() => Some(t.as_str()),
+            None if self.stalled => Some("The server is slow to answer"),
+            _ => None,
+        };
+        if let Some(t) = text {
+            let k = self.desk.scale;
+            if pics.sign.as_ref().is_none_or(|s| (s.0.as_str(), s.1) != (t, k.to_bits())) {
+                pics.sign = self.draw.sign(t, k).map(|p| (t.into(), k.to_bits(), p.width() as f32, buffer(&p)));
+            }
+            if let Some((_, _, w, b)) = &pics.sign {
+                memory(r, b, (((self.desk.screen.0 - w) / 2.0).round(), (16.0 * k).round()), None, 1.0, Kind::Unspecified, &mut out);
+            }
         }
         if self.frozen.is_some() {
             self.shell_elements(Target::Recovery, r, now, &mut out);
