@@ -118,7 +118,7 @@ const GREEN: [u8; 4] = [30, 200, 30, 255];
 fn a_native_window_is_shown_dragged_and_frozen() {
     let mut r = Rig::new("native");
     assert!(r.info().frozen.is_some(), "nothing works before the session says so");
-    r.view(vec![win(7, WinKind::Native, [100.0, 100.0, 300.0, 200.0]), win(8, WinKind::Elsewhere { host: "Laptop".into() }, [450.0, 80.0, 300.0, 300.0])], 0);
+    r.view(vec![win(7, WinKind::Native, [100.0, 100.0, 300.0, 200.0]), win(8, WinKind::Elsewhere { host: "Laptop".into(), icon: None }, [450.0, 80.0, 300.0, 300.0])], 0);
     let (mut s, _m) = surface(&r, Target::Window(7), (0.0, 0.0), RED);
     let (_rec, _m2) = surface(&r, Target::Recovery, (300.0, 100.0), GREEN);
     let p = r.shot("starting.png");
@@ -172,7 +172,7 @@ fn a_native_window_is_shown_dragged_and_frozen() {
 #[test]
 fn placeholders_ask_to_move_here() {
     let mut r = Rig::new("placeholder");
-    r.view(vec![win(8, WinKind::Elsewhere { host: "Laptop".into() }, [200.0, 80.0, 300.0, 300.0])], 0);
+    r.view(vec![win(8, WinKind::Elsewhere { host: "Laptop".into(), icon: None }, [200.0, 80.0, 300.0, 300.0])], 0);
     r.session.send(&FromSession::Freeze(None)).unwrap();
     // Middle of the button: half of the body, and 60 below that.
     let (x, y) = (350.0, 80.0 + 34.0 + 133.0 + 60.0);

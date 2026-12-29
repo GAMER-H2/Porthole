@@ -76,11 +76,11 @@ impl Porthole {
             } else {
                 d.bar = None;
             }
-            if let WinKind::Elsewhere { host } = &w.kind {
+            if let WinKind::Elsewhere { host, icon } = &w.kind {
                 let bar = if has_bar { (draw::BAR * k).round() } else { 0.0 };
-                let key: BodyKey = (w.title.clone(), host.clone(), f.w as i32, (f.h - bar) as i32, k.to_bits(), hover.is_some_and(|h| h.1.is_none()));
+                let key: BodyKey = (w.title.clone(), host.clone(), icon.clone(), f.w as i32, (f.h - bar) as i32, k.to_bits(), hover.is_some_and(|h| h.1.is_none()));
                 if d.body.as_ref().is_none_or(|b| b.0 != key) {
-                    d.body = self.draw.placeholder(&w.title, host, f.w / k, (f.h - bar) / k, k, key.5).map(|p| (key, buffer(&p)));
+                    d.body = self.draw.placeholder(&w.title, host, icon.as_deref(), f.w / k, (f.h - bar) / k, k, key.6).map(|p| (key, buffer(&p)));
                 }
             }
         }

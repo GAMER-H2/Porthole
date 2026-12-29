@@ -6,7 +6,7 @@ use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
     utils::Transform,
 };
-use tiny_skia::{Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, PremultipliedColorU8, SpreadMode, Stroke};
+use tiny_skia::{Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point, PremultipliedColorU8, SpreadMode, Stroke};
 
 pub const BAR: f32 = 34.0;
 const BAR_ON: [u8; 3] = [0x2e, 0x2b, 0x33];
@@ -178,18 +178,27 @@ impl Draw {
     }
 
     /// What stands in for a window that runs on another PC.
-    pub fn placeholder(&self, title: &str, host: &str, w: f32, h: f32, k: f32, hover: bool) -> Option<Pixmap> {
+    pub fn placeholder(&self, title: &str, host: &str, icon: Option<&str>, w: f32, h: f32, k: f32, hover: bool) -> Option<Pixmap> {
         let mut p = Pixmap::new((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32)?;
         p.fill(color([0x1d, 0x1b, 0x20]));
         let (cx, cy) = (w / 2.0, h / 2.0);
-        let icon = Rect::new((cx - 32.0) * k, (cy - 84.0) * k, 64.0 * k, 64.0 * k);
-        p.fill_path(&rounded(icon, 14.0 * k)?, &fill([0x5a, 0x50, 0x68]), FillRule::Winding, Transform2::identity(), None);
+        let at = Rect::new((cx - 32.0) * k, (cy - 84.0) * k, 64.0 * k, 64.0 * k);
+        let picture = icon.and_then(|f| Pixmap::load_png(f).ok());
+        if let Some(i) = &picture {
+            let size = at.w / i.width().max(i.height()) as f32;
+            let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+            p.draw_pixmap(0, 0, i.as_ref(), &paint, Transform2::from_row(size, 0.0, 0.0, size, at.x, at.y), None);
+        } else {
+            p.fill_path(&rounded(at, 14.0 * k)?, &fill([0x5a, 0x50, 0x68]), FillRule::Winding, Transform2::identity(), None);
+        }
         let mut line = |s: &str, y: f32, px: f32, c| {
             let width = self.text(None, s, 0.0, 0.0, px * k, (w - 24.0) * k, c);
             self.text(Some(&mut p), s, cx * k - width / 2.0, y * k, px * k, (w - 24.0) * k, c);
         };
         let letter: String = title.chars().next().into_iter().flat_map(char::to_uppercase).collect();
-        line(&letter, cy - 52.0, 28.0, FG);
+        if picture.is_none() {
+            line(&letter, cy - 52.0, 28.0, FG);
+        }
         line(title, cy + 2.0, 16.0, FG);
         line(&format!("Running on {host}"), cy + 24.0, 13.0, DIM);
         let b = move_here(w, h);

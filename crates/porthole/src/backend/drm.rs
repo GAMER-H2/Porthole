@@ -122,7 +122,7 @@ pub fn new(handle: &LoopHandle<'static, Porthole>) -> Result<(Box<dyn Backend>, 
         Ok(r) => {
             let alloc = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
             let node = DrmNode::from_file(&fd).ok();
-            let export = GbmFramebufferExporter::new(gbm.clone(), node.into());
+            let export = GbmFramebufferExporter::new(gbm.clone(), node);
             let have = r.egl_context().dmabuf_render_formats().clone();
             let c = DrmCompositor::new(&output, surface, None, alloc, export, formats, have, cursor, Some(gbm))?;
             Kind::Gl(Box::new(r), Box::new(c))

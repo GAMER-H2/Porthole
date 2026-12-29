@@ -129,8 +129,8 @@ pub enum WinKind {
     Native,
     /// A Wayland window of this PC.
     Local(u64),
-    /// Runs on another PC.
-    Elsewhere { host: String },
+    /// Runs on another PC. The icon is a PNG file.
+    Elsewhere { host: String, icon: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

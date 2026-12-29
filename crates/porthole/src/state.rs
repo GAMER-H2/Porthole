@@ -58,7 +58,7 @@ pub struct Decor {
 }
 
 pub type BarKey = (String, i32, u32, bool, Option<Btn>, bool);
-pub type BodyKey = (String, String, i32, i32, u32, bool);
+pub type BodyKey = (String, String, Option<String>, i32, i32, u32, bool);
 
 /// Identity of a plain rectangle, for damage tracking.
 pub struct Fill {
@@ -269,7 +269,8 @@ impl Porthole {
                     if on { s.states.set(x) } else { s.states.unset(x) };
                 }
             });
-            smithay::wayland::compositor::with_states(t.wl_surface(), |s| with_fractional_scale(s, |f| f.set_preferred_scale(k as f64)));
+            // Below one, some programs make up for it with a larger window. Shrinking their picture is up to us.
+            smithay::wayland::compositor::with_states(t.wl_surface(), |s| with_fractional_scale(s, |f| f.set_preferred_scale(k.max(1.0) as f64)));
             if t.is_initial_configure_sent() {
                 t.send_pending_configure();
             }
