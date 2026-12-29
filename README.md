@@ -1,0 +1,54 @@
+<img src="assets/icon.svg" width="96" alt="Porthole icon">
+
+# Porthole
+
+The Wayland compositor of [Hotdesk](https://github.com/GAMER-H2/hotdesk). It shows a
+desktop that lives on a server, next to ordinary Linux apps and games that run on this PC.
+
+> [!WARNING]
+> **This project is completely AI coded.** Every line, including the tests and this
+> README, was written by an AI (Claude). It has **only run in a virtual machine**, never on
+> a real screen, and its speed with real graphics cards is unknown. Look through the code
+> before you trust it.
+
+## Install
+
+Porthole comes with Hotdesk, and does little without it. To build only Porthole, with Rust,
+libinput, libseat, GBM, udev, xkbcommon and pixman installed:
+
+```
+cargo install --locked --git https://github.com/GAMER-H2/porthole porthole
+```
+
+## Use
+
+| Command | What it does |
+| --- | --- |
+| `porthole` | Use the screen of this PC, or a window if a desktop is already running |
+| `porthole --drm` | Use the screen and input devices of this PC |
+| `porthole --nested` | Open a window on a running desktop (untested) |
+| `porthole --headless 1280x720` | Draw without a screen, for tests |
+| `porthole --scale 2` | For screens with small pixels |
+
+| Key | What it does |
+| --- | --- |
+| Super | Launcher |
+| Super + ← → | Next space |
+| Alt + Tab | Next window |
+| Alt + F4 | Close the window |
+
+## Good to know
+
+- Moving, resizing and scrolling happen on this PC and never wait for the server.
+- A window that covers the screen is handed to the display hardware without a copy, if the
+  hardware can. This hasn't been tried on a real graphics card.
+- X11 apps work through [xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite).
+- Not there yet: more than one screen, screens plugged in later, variable refresh rate,
+  explicit sync, touch, and screen sharing.
+- `ui-host` programs talk to it over a private socket with shared memory. The messages are in
+  [crates/ipc](crates/ipc/src/lib.rs).
+
+## Licence
+
+Copyright (C) 2026 GAMER-H2. Porthole is free software under the
+[GNU General Public License, version 3](LICENSE).
