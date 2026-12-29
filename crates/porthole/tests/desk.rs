@@ -184,6 +184,29 @@ fn placeholders_ask_to_move_here() {
 }
 
 #[test]
+fn a_double_click_in_the_launcher_stays_there() {
+    let mut r = Rig::new("launcher");
+    r.view(vec![win(7, WinKind::Native, [0.0, 0.0, 800.0, 600.0])], 0);
+    let (mut s, _m) = surface(&r, Target::Window(7), (0.0, 0.0), RED);
+    let (mut l, _m2) = surface(&r, Target::Launcher, (300.0, 400.0), GREEN);
+    r.session.send(&FromSession::Freeze(None)).unwrap();
+    r.info();
+    let click = |r: &mut Rig| [true, false].map(|down| r.act(FromTest::Button { button: Button::Left, down }));
+    let down = |c: &mut Conn| std::iter::from_fn(|| c.recv::<ToSurface>().unwrap()).any(|m| matches!(m.0, ToSurface::Pointer { what: Pointer::Down { .. }, .. }));
+    [true, false].map(|down| r.act(FromTest::Key { code: 125, down }));
+    assert!(r.info().launcher);
+    r.act(FromTest::Move { x: 100.0, y: 400.0 });
+    click(&mut r);
+    l.send(&FromSurface::Shell { command: "close".into(), arg: "launcher".into() }).unwrap();
+    until("it to close", || (!r.info().launcher).then_some(()));
+    click(&mut r);
+    assert!(down(&mut l) && !down(&mut s), "the second click reached the window below");
+    std::thread::sleep(Duration::from_millis(450));
+    click(&mut r);
+    assert!(down(&mut s), "a later click is an ordinary one");
+}
+
+#[test]
 fn a_wayland_app_runs() {
     let mut r = Rig::new("wayland");
     r.session.send(&FromSession::Freeze(None)).unwrap();

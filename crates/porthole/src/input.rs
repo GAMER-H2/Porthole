@@ -293,6 +293,16 @@ impl Porthole {
         let clicks = if again { n.saturating_add(1) } else { 1 };
         self.clicks = (now, self.at, clicks);
         let hit = self.hit(x, y);
+        let launcher = match hit {
+            Hit::Surface(id, ..) if self.surfaces[&id].target == Target::Launcher => Some(id),
+            _ => None,
+        };
+        // Someone who double-clicks in the launcher doesn't mean the window that is under it once it has closed.
+        if let (true, Some(id), None) = (again, self.chosen, launcher) {
+            self.drag = Some(Drag::Surface(id));
+            return;
+        }
+        self.chosen = launcher;
         let menu = matches!(&hit, Hit::Wayland(_, s, _) if self.wl.popups.find_popup(s).is_some());
         if !menu {
             self.close_menus();

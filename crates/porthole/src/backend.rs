@@ -109,6 +109,7 @@ pub fn run(o: Options) -> Result<()> {
         draw: Draw::new(),
         dim: Default::default(),
         clicks: (now, (0.0, 0.0), 0),
+        chosen: None,
         super_alone: false,
         repeat: None,
         clipboard: None,

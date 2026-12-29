@@ -123,6 +123,8 @@ pub struct Porthole {
     pub draw: Draw,
     pub dim: Fill,
     pub clicks: (Instant, (f64, f64), u8),
+    /// The launcher, if the last click was in it.
+    pub chosen: Option<u64>,
     pub super_alone: bool,
     pub repeat: Option<smithay::reexports::calloop::RegistrationToken>,
     pub clipboard: Option<String>,
