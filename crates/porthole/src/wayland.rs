@@ -29,9 +29,12 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Serial},
     wayland::{
         buffer::BufferHandler,
-        compositor::{CompositorClientState, CompositorHandler, CompositorState, get_parent, is_sync_subsurface, with_states},
+        compositor::{
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, add_blocker, add_pre_commit_hook, get_parent,
+            is_sync_subsurface, with_states,
+        },
         cursor_shape::CursorShapeManagerState,
-        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState},
         output::{OutputHandler, OutputManagerState},
         pointer_constraints::{PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint},
@@ -56,6 +59,7 @@ use smithay::{
 };
 
 use crate::{
+    draw::BAR,
     state::{Focus, Local, Porthole, size},
 };
 
@@ -258,8 +262,26 @@ impl Porthole {
             && let Some(id) = self.window_of(t.wl_surface())
         {
             self.set_state(id, state);
+        } else if let Some(l) = self.local_of(t.wl_surface()).and_then(|id| self.locals.get_mut(&id)) {
+            // It isn't on the desk yet, but its first picture can already have the right size.
+            l.want = Some(state).filter(|s| matches!(s, State::Maximized | State::Fullscreen));
+            let bar = if l.decorated { BAR } else { 0.0 };
+            let (room, a, b) = (self.desk.view.size, self.desk.to_space(0.0, 0.0), self.desk.to_space(self.desk.screen.0, self.desk.screen.1));
+            t.with_pending_state(|s| {
+                s.size = match state {
+                    State::Fullscreen => Some(((b.0 - a.0).round() as i32, (b.1 - a.1).round() as i32).into()),
+                    State::Maximized => Some((room.0.round() as i32, (room.1 - bar).round() as i32).into()),
+                    _ => None,
+                };
+                for (on, x) in [(state == State::Fullscreen, Xdg::Fullscreen), (state == State::Maximized, Xdg::Maximized)] {
+                    if on { s.states.set(x) } else { s.states.unset(x) };
+                }
+            });
         }
-        t.send_configure();
+        // Its first size waits until it has said all that it wants.
+        if t.is_initial_configure_sent() {
+            t.send_configure();
+        }
     }
 }
 
@@ -270,6 +292,30 @@ impl CompositorHandler for Porthole {
 
     fn client_compositor_state<'a>(&self, c: &'a Client) -> &'a CompositorClientState {
         &c.get_data::<ClientState>().expect("set when it connected").compositor
+    }
+
+    /// A frame counts once the GPU has finished it. Until then the last one stays, so a game that is hard on the GPU
+    /// doesn't hold up everything else.
+    fn new_surface(&mut self, surface: &WlSurface) {
+        add_pre_commit_hook::<Self, _>(surface, |p, _, surface| {
+            let frame = with_states(surface, |s| match &s.cached_state.get::<SurfaceAttributes>().pending().buffer {
+                Some(BufferAssignment::NewBuffer(b)) => get_dmabuf(b).cloned().ok(),
+                _ => None,
+            });
+            // There is nothing to wait for if it is finished already.
+            if let Some(client) = surface.client()
+                && let Some((blocker, source)) = frame.and_then(|f| f.generate_blocker(Interest::READ).ok())
+            {
+                let added = p.handle.insert_source(source, move |_, _, p| {
+                    let dh = p.display.clone();
+                    p.client_compositor_state(&client).blocker_cleared(p, &dh);
+                    Ok(())
+                });
+                if added.is_ok() {
+                    add_blocker(surface, blocker);
+                }
+            }
+        });
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -401,7 +447,7 @@ impl XdgShellHandler for Porthole {
     fn new_toplevel(&mut self, t: ToplevelSurface) {
         let run = self.display.get_client(t.wl_surface().id()).ok().and_then(|c| c.get_data::<ClientState>().map(|d| d.run)).unwrap_or(0);
         self.next_local += 1;
-        let l = Local { window: Window::new_wayland_window(t), run, title: String::new(), open: false, decorated: false, sent: None };
+        let l = Local { window: Window::new_wayland_window(t), run, title: String::new(), open: false, decorated: false, sent: None, want: None };
         self.locals.insert(self.next_local, l);
     }
 

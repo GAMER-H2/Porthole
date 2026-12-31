@@ -82,6 +82,8 @@ pub struct Local {
     /// We draw its title bar.
     pub decorated: bool,
     pub sent: Option<(i32, i32, State, bool)>,
+    /// What it asked to be before it was on the desk, as games do.
+    pub want: Option<State>,
 }
 
 #[derive(Default)]
@@ -173,6 +175,13 @@ impl Porthole {
                     self.drag = None;
                 }
                 self.arrange();
+                for w in self.desk.view.windows.clone() {
+                    if let WinKind::Local(l) = w.kind
+                        && let Some(state) = self.locals.get_mut(&l).and_then(|l| l.want.take())
+                    {
+                        self.set_state(w.id, state);
+                    }
+                }
             }
             FromSession::Focus(id) => self.set_focus(Some(Focus::Window(id))),
             FromSession::Freeze(why) => self.freeze(why),
@@ -267,7 +276,7 @@ impl Porthole {
             let active = self.focus == Some(Focus::Window(w.id));
             let Some(l) = self.locals.get_mut(&id) else { continue };
             let bar = if l.decorated && w.state != State::Fullscreen { BAR } else { 0.0 };
-            let conf = (f.w as i32, (f.h - bar).max(1.0) as i32, w.state, active);
+            let conf = (f.w.round() as i32, (f.h - bar).round().max(1.0) as i32, w.state, active);
             if l.sent == Some(conf) || w.state == State::Minimized {
                 continue;
             }
@@ -321,6 +330,10 @@ impl Porthole {
 
     /// A whole window on the screen. A Wayland window has the size it chose.
     pub fn frame(&self, w: &porthole_ipc::Win) -> Rect {
+        if w.state == State::Fullscreen {
+            // Exactly, or it would need another copy to be shown.
+            return Rect::new(0.0, 0.0, self.desk.screen.0, self.desk.screen.1);
+        }
         let mut f = self.desk.frame(w);
         let resizing = matches!(self.drag, Some(Drag::Resize { window, .. }) if window == w.id);
         if let WinKind::Local(l) = w.kind

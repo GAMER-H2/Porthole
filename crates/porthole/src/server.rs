@@ -189,7 +189,10 @@ impl Porthole {
     fn test(&mut self, id: u64, m: FromTest) {
         let now = self.start.elapsed().as_millis() as u32;
         match m {
-            FromTest::Move { x, y } => self.moved_to((x, y), None, now),
+            FromTest::Move { x, y } => {
+                let d = (x - self.at.0, y - self.at.1);
+                self.moved_to((x, y), Some((d, d, now as u64 * 1000)), now)
+            }
             FromTest::Button { button, down } => self.button(button, down, now),
             FromTest::Wheel { dy } => self.wheel(0.0, dy, true, now),
             FromTest::Key { code, down } => self.key(code, down, now),

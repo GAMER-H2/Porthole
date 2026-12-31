@@ -193,7 +193,7 @@ fn a_double_click_in_the_launcher_stays_there() {
     r.info();
     let click = |r: &mut Rig| [true, false].map(|down| r.act(FromTest::Button { button: Button::Left, down }));
     let down = |c: &mut Conn| std::iter::from_fn(|| c.recv::<ToSurface>().unwrap()).any(|m| matches!(m.0, ToSurface::Pointer { what: Pointer::Down { .. }, .. }));
-    [true, false].map(|down| r.act(FromTest::Key { code: 125, down }));
+    let _ = [true, false].map(|down| r.act(FromTest::Key { code: 125, down }));
     assert!(r.info().launcher);
     r.act(FromTest::Move { x: 100.0, y: 400.0 });
     click(&mut r);
@@ -238,6 +238,30 @@ fn a_wayland_app_runs() {
     r.shot("foot-small.png");
     r.session.send(&FromSession::CloseLocal { local }).unwrap();
     r.event("the end", |e| *e == Event::Closed { local });
+}
+
+#[test]
+fn an_app_starts_as_large_as_it_asks() {
+    let mut r = Rig::new("full");
+    r.session.send(&FromSession::Freeze(None)).unwrap();
+    let sock = r.dir.join("app.sock");
+    r.session.send(&FromSession::Listen { run: 42, path: sock.to_str().unwrap().into() }).unwrap();
+    r.info();
+    for (how, state, size) in [("--fullscreen", State::Fullscreen, (800.0, 644.0)), ("--maximized", State::Maximized, (800.0, 600.0))] {
+        let app = Command::new("foot").args([how, "sh", "-c", "exec cat"]).env("WAYLAND_DISPLAY", &sock).env("XDG_RUNTIME_DIR", &r.dir).stderr(Stdio::null()).spawn();
+        r.apps.push(app.expect("foot is needed for this test"));
+        let o = r.event("a window", |e| matches!(e, Event::Opened { .. }));
+        let Event::Opened { local, size: first, .. } = o.event else { panic!("{o:?}") };
+        // It would have a bar if it were an ordinary window.
+        let bar = if state == State::Fullscreen { 34.0 } else { 0.0 };
+        assert_eq!((first.0, first.1 - bar), size, "{how} was too late for its first picture");
+        r.view(vec![win(local, WinKind::Local(local), [40.0, 40.0, 300.0, 200.0])], o.serial);
+        r.event("its state", |e| *e == Event::SetState { window: local, state });
+        let f = r.info().windows[0].2;
+        assert_eq!((f.x, f.y, f.w, f.h), (0.0, 0.0, size.0, size.1));
+        r.session.send(&FromSession::CloseLocal { local }).unwrap();
+        r.event("the end", |e| *e == Event::Closed { local });
+    }
 }
 
 #[test]

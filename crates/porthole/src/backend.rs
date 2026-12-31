@@ -57,6 +57,11 @@ pub trait Backend {
         Ok(None)
     }
 
+    /// A picture of everything, if it takes the graphics card to make one.
+    fn shot(&mut self, _: &Porthole) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
     /// Goes to another virtual terminal.
     fn switch(&mut self, _: i32) {}
 }
@@ -95,8 +100,8 @@ pub fn run(o: Options) -> Result<()> {
     let handle = events.handle();
     let (dh, backend, out, start): (_, Box<dyn Backend>, _, Box<dyn FnOnce(&mut Porthole) -> Result<()>>) = match o.mode {
         crate::Mode::Headless(w, h) => {
-            let (b, out) = headless::new(w, h)?;
-            (display.handle(), Box::new(b), out, Box::new(|_| Ok(())))
+            let (b, out, start) = headless::new(w, h, o.gpu.as_deref())?;
+            (display.handle(), Box::new(b), out, start)
         }
         crate::Mode::Nested => {
             let (b, out, start) = nested::new(&handle)?;
@@ -268,8 +273,22 @@ impl Porthole {
         self.tell_frozen_shown();
     }
 
-    /// Draws everything once more, in software, into a file.
+    /// Draws everything once more, into a file.
     fn shot(&mut self, path: &str) -> Result<()> {
+        let mut b = self.backend.take().expect("put back after every use");
+        let data = b.shot(self);
+        self.backend = Some(b);
+        let mut data = match data? {
+            Some(d) => d,
+            None => self.drawn()?,
+        };
+        data.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+        let Some(size) = tiny_skia::IntSize::from_wh(self.desk.screen.0 as u32, self.desk.screen.1 as u32) else { anyhow::bail!("no size") };
+        tiny_skia::Pixmap::from_vec(data, size).ok_or_else(|| anyhow::anyhow!("a picture of another size"))?.save_png(path)?;
+        Ok(())
+    }
+
+    fn drawn(&self) -> Result<Vec<u8>> {
         let mut r = PixmanRenderer::new()?;
         let (w, h) = (self.desk.screen.0 as i32, self.desk.screen.1 as i32);
         let mut image: Image<'static, 'static> = r.create_buffer(Fourcc::Abgr8888, Size::<i32, Buffer>::from((w, h)))?;
@@ -277,11 +296,7 @@ impl Porthole {
         let mut fb = r.bind(&mut image)?;
         OutputDamageTracker::new((w, h), 1.0, Transform::Normal).render_output(&mut r, &mut fb, 0, &e, BACK)?;
         let map = r.copy_framebuffer(&fb, Rectangle::from_size((w, h).into()), Fourcc::Abgr8888)?;
-        let mut data = r.map_texture(&map)?.to_vec();
-        data.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
-        let Some(size) = tiny_skia::IntSize::from_wh(w as u32, h as u32) else { anyhow::bail!("no size") };
-        tiny_skia::Pixmap::from_vec(data, size).ok_or_else(|| anyhow::anyhow!("a picture of another size"))?.save_png(path)?;
-        Ok(())
+        Ok(r.map_texture(&map)?.to_vec())
     }
 }
 

@@ -7,8 +7,8 @@ desktop that lives on a server, next to ordinary Linux apps and games that run o
 
 > [!WARNING]
 > **This project is completely AI coded.** Every line, including the tests and this
-> README, was written by an AI (Claude). It has **only run in a virtual machine**, never on
-> a real screen, and its speed with real graphics cards is unknown. Look through the code
+> README, was written by an AI (Claude). It has run in
+> virtual machines and on **one real PC**. Look through the code
 > before you trust it.
 
 ## Install
@@ -27,7 +27,7 @@ cargo install --locked --git https://github.com/GAMER-H2/porthole porthole
 | `porthole` | Use the screen of this PC, or a window if a desktop is already running |
 | `porthole --drm` | Use the screen and input devices of this PC |
 | `porthole --nested` | Open a window on a running desktop (untested) |
-| `porthole --headless 1280x720` | Draw without a screen, for tests |
+| `porthole --headless 1280x720` | Draw without a screen, for tests. With `--gpu /dev/dri/renderD128`, apps can use that graphics card |
 | `porthole --scale 1.5` | Size of everything. Otherwise it follows from the size of the screen |
 
 | Key | What it does |
@@ -43,7 +43,8 @@ cargo install --locked --git https://github.com/GAMER-H2/porthole porthole
 
 - Moving, resizing and scrolling happen on this PC and never wait for the server.
 - A window that covers the screen is handed to the display hardware without a copy, if the
-  hardware can. This hasn't been tried on a real graphics card.
+  hardware can. Whether it does hasn't been checked on a real screen.
+- A game's frame is shown once the graphics card has finished it, so a slow game doesn't slow down the rest.
 - X11 apps work through [xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite).
 - It uses one screen at a time. When that is unplugged, it goes on with another.
 - The keyboard layout comes from the `XKB_DEFAULT_*` variables.
