@@ -163,6 +163,7 @@ pub fn run(o: Options) -> Result<()> {
         stopping: false,
         backend: Some(backend),
         choice: Choice::default(),
+        vrr: true,
         scale: o.scale,
         monitors: None,
         stepped: now,

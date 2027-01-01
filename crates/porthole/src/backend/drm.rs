@@ -338,7 +338,7 @@ impl Backend for Drm {
         let now = Instant::now();
         let s = &mut *s;
         // Only for a game on its own. Elsewhere the screen would slow down whenever little happens.
-        let vrr = s.waits && p.alone();
+        let vrr = s.waits && p.vrr && p.alone();
         if let Kind::Gl(_, Some(c)) = &mut s.kind
             && c.vrr_enabled() != vrr
             && let Err(e) = c.use_vrr(vrr)

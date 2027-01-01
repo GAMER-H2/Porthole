@@ -106,6 +106,8 @@ pub enum FromSession {
     Display(Display),
     /// Whether to send [`Event::Pace`] every second.
     Watch(bool),
+    /// Whether the screen may wait for a window that is alone on it, which it may by default.
+    Vrr(bool),
 }
 
 /// How pictures reached the screen in the last second.

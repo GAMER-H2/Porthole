@@ -163,6 +163,8 @@ pub struct Porthole {
     pub backend: Option<Box<dyn Backend>>,
     /// How the session wants the monitors to be used.
     pub choice: Display,
+    /// Whether the screen may wait for a window that is alone on it. Some monitors get brighter and darker with that.
+    pub vrr: bool,
     /// From the command line, unless the session says otherwise.
     pub scale: Option<f32>,
     /// `None` where there is nothing to choose.
@@ -217,6 +219,7 @@ impl Porthole {
                 self.choice = d;
                 self.look();
             }
+            FromSession::Vrr(on) => self.vrr = on,
             FromSession::Watch(on) => {
                 if self.watch.is_some() != on {
                     self.watch = on.then(Watch::default);
