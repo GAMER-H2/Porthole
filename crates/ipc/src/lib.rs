@@ -62,6 +62,9 @@ pub enum Target {
     Notices,
     /// Shown whenever the desk is frozen. It alone gets input then.
     Recovery,
+    /// Above everything, also above a game in full screen. Only what is painted takes input. The user moves it once it
+    /// has sent `shell("drag", "overlay")`.
+    Overlay,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -101,6 +104,29 @@ pub enum FromSession {
     Stalled(bool),
     /// How to use the monitors. Answered by [`Event::Monitors`].
     Display(Display),
+    /// Whether to send [`Event::Pace`] every second.
+    Watch(bool),
+}
+
+/// How pictures reached the screen in the last second.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pace {
+    /// Pictures that were shown.
+    pub shown: f32,
+    /// Pictures that the window in front has drawn, if it is a Wayland window of this PC.
+    pub drawn: Option<f32>,
+    /// Longest time between two of those, in milliseconds.
+    pub gap: f32,
+    /// Longest time that one of those waited for its turn on the screen, in milliseconds.
+    pub wait: f32,
+    /// Longest time it took to put a picture together, in milliseconds.
+    pub draw: f32,
+    /// Thousandths of a hertz.
+    pub rate: u32,
+    /// The screen waits for the window in front.
+    pub vrr: bool,
+    /// The window in front is shown without a copy.
+    pub direct: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -202,6 +228,8 @@ pub enum Event {
     Monitors { all: Vec<Monitor>, look: Look },
     /// A key for the volume.
     Volume(Volume),
+    /// Every second, after [`FromSession::Watch`].
+    Pace(Pace),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +356,8 @@ pub struct Info {
     /// Milliseconds spent on drawing, one per frame.
     pub draw: Vec<f32>,
     pub launcher: bool,
+    /// Milliseconds that each picture of a Wayland window waited until it was drawn.
+    pub waits: Vec<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

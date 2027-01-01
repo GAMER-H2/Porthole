@@ -46,6 +46,7 @@ pub enum Drag {
     MoveHere { window: u64 },
     /// Held inside of a surface, which hears about it until the button is let go.
     Surface(u64),
+    Overlay { from: (f32, f32), start: (f32, f32) },
 }
 
 /// A picture that belongs to a window, and what it was made from.
@@ -84,6 +85,8 @@ pub struct Local {
     pub sent: Option<(i32, i32, State, bool)>,
     /// What it asked to be before it was on the desk, as games do.
     pub want: Option<State>,
+    /// The size of the whole screen, if its last picture had that.
+    pub covers: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -93,6 +96,20 @@ pub struct Stats {
     pub draw: Vec<f32>,
     /// The first input since the last frame.
     pub input: Option<Instant>,
+    pub waits: Vec<f32>,
+    /// When the first picture of a Wayland window came that isn't on the screen yet.
+    pub came: Option<Instant>,
+}
+
+/// What [`porthole_ipc::Pace`] is made from.
+#[derive(Default)]
+pub struct Watch {
+    pub since: Option<Instant>,
+    pub shown: u32,
+    pub drawn: u32,
+    pub last: Option<Instant>,
+    /// Milliseconds: between pictures, until they were shown, and to put them together.
+    pub worst: [f32; 3],
 }
 
 pub struct Porthole {
@@ -132,10 +149,16 @@ pub struct Porthole {
     pub clipboard: Option<String>,
     pub shots: Vec<(u64, String)>,
     pub stats: Stats,
+    /// Someone wants to know how fast everything is.
+    pub watch: Option<Watch>,
     /// Something changed that the screen doesn't show yet.
     pub dirty: bool,
     /// A frame is on its way to the screen.
     pub busy: bool,
+    /// Nothing went to the screen, but whoever waits for a frame will still get one soon.
+    pub idle: bool,
+    /// Where in which Wayland surface the pointer was last said to be.
+    pub told: Option<(WlSurface, smithay::utils::Point<f64, smithay::utils::Logical>)>,
     pub stopping: bool,
     pub backend: Option<Box<dyn Backend>>,
     /// How the session wants the monitors to be used.
@@ -146,6 +169,8 @@ pub struct Porthole {
     pub monitors: Option<(Vec<Monitor>, Look)>,
     pub stepped: Instant,
     pub start: Instant,
+    /// Where the overlay is, in units of the screen.
+    pub overlay: (f32, f32),
 }
 
 impl Porthole {
@@ -191,6 +216,11 @@ impl Porthole {
             FromSession::Display(d) => {
                 self.choice = d;
                 self.look();
+            }
+            FromSession::Watch(on) => {
+                if self.watch.is_some() != on {
+                    self.watch = on.then(Watch::default);
+                }
             }
             FromSession::CloseLocal { local } => {
                 if let Some(t) = self.locals.get(&local).and_then(|l| l.window.toplevel()) {
@@ -312,11 +342,26 @@ impl Porthole {
                 Some(w) => (self.body(w), self.desk.zoom(), w.state != State::Minimized),
                 None => (s.sent.map_or(Rect::default(), |c| Rect::new(0.0, 0.0, c.0 * c.2, c.1 * c.2)), s.sent.map_or(k, |c| c.2), false),
             },
-            Target::Panel => (panel, k, true),
+            Target::Panel => (panel, k, self.has_panel()),
             Target::Launcher => (Rect::new((8.0 * k).round(), (panel.y - h - 8.0 * k).max(0.0).round(), w, h.min(panel.y)), k, self.launcher),
             Target::Notices => (Rect::new(sw - w, 0.0, w, h.min(panel.y)), k, true),
+            // Its height is room it may not use, so only a part of that has to stay on the screen.
+            Target::Overlay => {
+                let (x, y) = (self.overlay.0 * k, self.overlay.1 * k);
+                (Rect::new(x.min(sw - w).max(0.0).round(), y.min(sh - 60.0 * k).max(0.0).round(), w, h), k, self.frozen.is_none())
+            }
             Target::Recovery => (Rect::new(((sw - w) / 2.0).round(), ((sh - h) / 2.0).round(), w, h), k, self.frozen.is_some()),
         }
+    }
+
+    /// Whether the bar at the bottom can be seen. The launcher brings it along, as it is the way out of a game.
+    pub fn has_panel(&self) -> bool {
+        self.launcher || self.desk.order().first().is_none_or(|w| w.state != State::Fullscreen)
+    }
+
+    /// The window of this PC that has the whole screen to itself, such as a game.
+    pub fn alone(&self) -> bool {
+        !self.has_panel() && self.frozen.is_none() && self.desk.order().first().is_some_and(|w| matches!(w.kind, WinKind::Local(_)))
     }
 
     /// Whether a window has a title bar of ours.
@@ -407,6 +452,15 @@ impl Porthole {
         match (command, arg) {
             ("toggle", "launcher") => self.set_launcher(!self.launcher),
             ("close", "launcher") => self.set_launcher(false),
+            ("drag", "overlay") => {
+                // Only while the button that started this is still down on it.
+                if let Some((id, r)) = self.surface(Target::Overlay).map(|(id, _)| (id, self.place(id).0))
+                    && matches!(self.drag, Some(Drag::Surface(s)) if s == id)
+                {
+                    let k = self.desk.scale;
+                    self.drag = Some(Drag::Overlay { from: (self.at.0 as f32, self.at.1 as f32), start: (r.x / k, r.y / k) });
+                }
+            }
             _ => tracing::warn!("no shell command {command} {arg}"),
         }
     }
@@ -439,6 +493,7 @@ impl Porthole {
             input_to_frame: last(&self.stats.input_to_frame),
             draw: last(&self.stats.draw),
             launcher: self.launcher,
+            waits: last(&self.stats.waits),
         })
     }
 }

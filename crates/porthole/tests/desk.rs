@@ -8,6 +8,10 @@ use std::{
 
 use porthole_ipc::*;
 
+#[path = "common/game.rs"]
+mod game;
+use game::Game;
+
 struct Rig {
     dir: PathBuf,
     child: Child,
@@ -33,10 +37,14 @@ fn next<T: serde::de::DeserializeOwned>(c: &mut Conn, what: &str) -> T {
 
 impl Rig {
     fn new(name: &str) -> Self {
+        Self::sized(name, "800x644")
+    }
+
+    fn sized(name: &str, size: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("porthole-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("p.sock");
-        let child = Command::new(env!("CARGO_BIN_EXE_porthole")).args(["--headless", "800x644", "--test", "--socket"]).arg(&sock).spawn().unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_porthole")).args(["--headless", size, "--test", "--socket"]).arg(&sock).spawn().unwrap();
         let session = until("the socket", || Conn::connect(&sock, Role::Session).ok());
         let user = Conn::connect(&sock, Role::Test).unwrap();
         let mut r = Self { dir, child, apps: vec![], session, user };
@@ -70,6 +78,20 @@ impl Rig {
     fn view(&mut self, windows: Vec<Win>, seen: u64) {
         self.session.send(&FromSession::View(View { space: 1, size: (800.0, 600.0), windows, seen })).unwrap();
         self.info();
+    }
+
+    /// A window of a game in the space, and what the session calls it.
+    fn game(&mut self, w: i32, h: i32) -> (Game, u64) {
+        self.session.send(&FromSession::Freeze(None)).unwrap();
+        let sock = self.dir.join("app.sock");
+        self.session.send(&FromSession::Listen { run: 42, path: sock.to_str().unwrap().into() }).unwrap();
+        self.info();
+        let mut g = Game::new(&sock);
+        g.draw(w, h);
+        let o = self.event("a window", |e| matches!(e, Event::Opened { .. }));
+        let Event::Opened { local, .. } = o.event else { panic!() };
+        self.view(vec![win(1, WinKind::Local(local), [100.0, 100.0, w as f32, h as f32 + 34.0])], o.serial);
+        (g, local)
     }
 
     /// Waits for an event, and passes over others.
@@ -207,6 +229,32 @@ fn a_double_click_in_the_launcher_stays_there() {
 }
 
 #[test]
+fn the_overlay_is_above_everything_and_can_be_moved() {
+    let mut r = Rig::new("overlay");
+    let mut w = win(7, WinKind::Native, [0.0, 0.0, 800.0, 600.0]);
+    w.state = State::Fullscreen;
+    r.view(vec![w], 0);
+    let (_s, _m) = surface(&r, Target::Window(7), (0.0, 0.0), RED);
+    let (mut o, _m2) = surface(&r, Target::Overlay, (200.0, 100.0), GREEN);
+    r.session.send(&FromSession::Freeze(None)).unwrap();
+    r.info();
+    let p = r.shot("overlay.png");
+    assert_eq!([at(&p, 20, 20), at(&p, 300, 200), at(&p, 400, 630)], [GREEN, RED, RED].map(|c| [c[0], c[1], c[2]]));
+    r.act(FromTest::Move { x: 50.0, y: 50.0 });
+    r.act(FromTest::Button { button: Button::Left, down: true });
+    o.send(&FromSurface::Shell { command: "drag".into(), arg: "overlay".into() }).unwrap();
+    until("it to follow", || {
+        r.act(FromTest::Move { x: 350.0, y: 230.0 });
+        (at(&r.shot("overlay.png"), 320, 200) == [30, 200, 30]).then_some(())
+    });
+    r.act(FromTest::Button { button: Button::Left, down: false });
+    let up = |c: &mut Conn| std::iter::from_fn(|| c.recv::<ToSurface>().unwrap()).any(|m| matches!(m.0, ToSurface::Pointer { what: Pointer::Up { .. }, .. }));
+    assert!(up(&mut o));
+    r.act(FromTest::Move { x: 50.0, y: 50.0 });
+    assert_eq!(at(&r.shot("overlay.png"), 320, 200), [30, 200, 30], "it stays there");
+}
+
+#[test]
 fn a_wayland_app_runs() {
     let mut r = Rig::new("wayland");
     r.session.send(&FromSession::Freeze(None)).unwrap();
@@ -262,6 +310,92 @@ fn an_app_starts_as_large_as_it_asks() {
         r.session.send(&FromSession::CloseLocal { local }).unwrap();
         r.event("the end", |e| *e == Event::Closed { local });
     }
+}
+
+#[test]
+fn a_game_that_holds_the_pointer_hears_of_no_jumps() {
+    let mut r = Rig::new("pointer");
+    let (mut g, _) = r.game(400, 300);
+    // Its content begins below its bar.
+    r.act(FromTest::Move { x: 150.0, y: 184.0 });
+    assert_eq!(g.heard(), ["enter 50 50"]);
+    let click = |r: &mut Rig| [true, false].map(|down| r.act(FromTest::Button { button: Button::Left, down }));
+    click(&mut r);
+    assert_eq!(g.heard(), ["Value(Pressed)", "Value(Released)"]);
+
+    let l = g.lock();
+    g.hint(&l, 200.0, 150.0);
+    r.act(FromTest::Move { x: 700.0, y: 600.0 });
+    click(&mut r);
+    assert_eq!(g.heard(), ["Value(Pressed)", "Value(Released)"], "a click is no motion");
+    l.destroy();
+    g.sync();
+    r.act(FromTest::Move { x: 301.0, y: 284.0 });
+    assert_eq!(g.heard(), ["at 201 150"]);
+
+    let c = g.confine();
+    r.act(FromTest::Move { x: 790.0, y: 284.0 });
+    assert_eq!(g.heard(), ["at 399 150"], "it can't leave");
+    c.destroy();
+    g.sync();
+    r.act(FromTest::Move { x: 790.0, y: 284.0 });
+    r.act(FromTest::Move { x: 300.0, y: 284.0 });
+    assert_eq!(g.heard(), ["enter 200 150"]);
+}
+
+#[test]
+fn a_game_as_large_as_the_screen_covers_the_bar() {
+    let mut r = Rig::new("covers");
+    let (_panel, _m) = surface(&r, Target::Panel, (0.0, 0.0), RED);
+    let (mut g, _) = r.game(400, 300);
+    let bar = |r: &mut Rig, name: &str| at(&r.shot(name), 700, 630) == [200, 30, 30];
+    assert!(bar(&mut r, "small.png"));
+    g.draw(800, 644);
+    assert!(bar(&mut r, "decorated.png"), "a window with a bar of ours is no game in full screen");
+    g.undecorate();
+    g.draw(400, 300);
+    g.draw(800, 644);
+    r.event("full screen", |e| *e == Event::SetState { window: 1, state: State::Fullscreen });
+    assert!(!bar(&mut r, "covers.png"));
+    // The launcher brings the bar back, and a key leaves full screen.
+    let _ = [true, false].map(|down| r.act(FromTest::Key { code: 125, down }));
+    assert!(bar(&mut r, "launcher.png"));
+    let _ = [true, false].map(|down| r.act(FromTest::Key { code: 125, down }));
+    assert!(!bar(&mut r, "covers-again.png"));
+    let _ = [(125, true), (33, true), (33, false), (125, false)].map(|(code, down)| r.act(FromTest::Key { code, down }));
+    r.event("an ordinary window", |e| *e == Event::SetState { window: 1, state: State::Normal });
+    assert!(bar(&mut r, "normal.png"));
+    g.draw(400, 300);
+    g.draw(800, 644);
+    r.event("full screen", |e| *e == Event::SetState { window: 1, state: State::Fullscreen });
+    g.draw(640, 480);
+    r.event("a smaller window", |e| *e == Event::SetState { window: 1, state: State::Normal });
+}
+
+/// A pointer that a game hides moves all the time, which shows nothing. Its pictures must not wait because of that.
+#[test]
+fn pictures_of_a_slow_game_come_at_even_times() {
+    let mut r = Rig::sized("pace", "800x644@100");
+    let (mut g, _) = r.game(400, 300);
+    r.session.send(&FromSession::Watch(true)).unwrap();
+    // What moves is under the window, so nothing of it is seen.
+    r.act(FromTest::Move { x: 300.0, y: 284.0 });
+    g.hide();
+    r.act(FromTest::ResetStats);
+    for i in 0..60 {
+        for x in 0..12 {
+            r.act(FromTest::Move { x: 300.0 + ((i + x) % 50) as f64, y: 284.0 });
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        g.draw(400, 300);
+    }
+    let mut w = r.info().waits;
+    w.sort_by(f32::total_cmp);
+    println!("{} pictures, waited {:.1} ms median, {:.1} for nine of ten, {:.1} worst", w.len(), w[w.len() / 2], w[w.len() * 9 / 10], w[w.len() - 1]);
+    assert!(w.len() > 50 && w[w.len() * 9 / 10] < 5.0);
+    let p = r.event("the pace", |e| matches!(e, Event::Pace(_)));
+    let Event::Pace(p) = p.event else { panic!() };
+    assert!(p.rate == 100_000 && p.shown > 10.0 && p.drawn.is_some_and(|d| (10.0..50.0).contains(&d)) && p.gap > 20.0, "{p:?}");
 }
 
 #[test]

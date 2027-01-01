@@ -5,7 +5,8 @@ use std::{collections::HashMap, io::Write, os::fd::OwnedFd, sync::Arc};
 use porthole_ipc::{Event, State, ToSurface, WinKind};
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf, delegate_fractional_scale, delegate_output,
+    backend::drm::DrmDeviceFd,
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf, delegate_drm_syncobj, delegate_fractional_scale, delegate_output,
     delegate_pointer_constraints, delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
     delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{PopupKind, PopupManager, Window, find_popup_root_surface, get_popup_toplevel_coords},
@@ -21,7 +22,7 @@ use smithay::{
             shell::server::xdg_toplevel::{ResizeEdge, State as Xdg},
         },
         wayland_server::{
-            Client, Display, Resource,
+            Client, Display, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason},
             protocol::{wl_buffer::WlBuffer, wl_output::WlOutput, wl_seat::WlSeat, wl_surface::WlSurface},
         },
@@ -35,6 +36,7 @@ use smithay::{
         },
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
+        drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState, supports_syncobj_eventfd},
         fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState},
         output::{OutputHandler, OutputManagerState},
         pointer_constraints::{PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint},
@@ -73,6 +75,7 @@ pub struct Wayland {
     pub data: DataDeviceState,
     pub primary: PrimarySelectionState,
     pub dmabuf: DmabufState,
+    syncobj: Option<DrmSyncobjState>,
     pub popups: PopupManager,
     pub seat: Seat<Porthole>,
     pub output: Output,
@@ -121,6 +124,7 @@ impl Wayland {
             data: DataDeviceState::new::<Porthole>(&dh),
             primary,
             dmabuf: DmabufState::new(),
+            syncobj: None,
             popups: PopupManager::default(),
             seats,
             seat,
@@ -136,6 +140,17 @@ impl Wayland {
             })
             .map_err(|e| e.error)?;
         Ok(s)
+    }
+}
+
+impl Wayland {
+    /// Lets apps say when a picture is finished, instead of leaving that to the driver.
+    pub fn syncs(&mut self, display: &DisplayHandle, gpu: DrmDeviceFd) {
+        if supports_syncobj_eventfd(&gpu) {
+            self.syncobj = Some(DrmSyncobjState::new::<Porthole>(display, gpu));
+        } else {
+            tracing::info!("no explicit sync on this PC");
+        }
     }
 }
 
@@ -239,11 +254,44 @@ impl Porthole {
             return;
         }
         let drawn = with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false);
+        let (g, whole) = (l.window.geometry().size, self.desk.whole());
+        let covers = (drawn && !l.decorated && g.w >= whole.0 && g.h >= whole.1).then_some(whole);
+        let before = std::mem::replace(&mut l.covers, covers);
+        if l.open && covers != before {
+            // Many games only make their window as large as the screen, and mean full screen by it.
+            let state = self.window_of(surface).and_then(|id| Some((id, self.desk.get(id)?.state)));
+            match state {
+                Some((id, State::Normal | State::Maximized)) if covers.is_some() => self.set_state(id, State::Fullscreen),
+                // It became smaller by itself. If the screen changed instead, its next picture will fit again.
+                Some((id, State::Fullscreen)) if before == Some(whole) => self.set_state(id, State::Normal),
+                _ => {}
+            }
+            return;
+        }
         if drawn && !l.open {
             l.open = true;
+            if covers.is_some() {
+                l.want.get_or_insert(State::Fullscreen);
+            }
             let (run, title, size) = (l.run, l.title.clone(), size(&l.window, l.decorated));
             self.wl.output.enter(surface);
             self.tell(Event::Opened { run, local: id, title, size });
+        }
+    }
+
+    /// A Wayland window has a new picture.
+    fn came(&mut self, local: u64) {
+        let now = std::time::Instant::now();
+        if self.desk.order().iter().any(|w| w.kind == WinKind::Local(local)) {
+            self.stats.came.get_or_insert(now);
+        }
+        if let Some(w) = &mut self.watch
+            && self.desk.order().first().is_some_and(|w| w.kind == WinKind::Local(local))
+        {
+            w.drawn += 1;
+            if let Some(l) = w.last.replace(now) {
+                w.worst[0] = w.worst[0].max((now - l).as_secs_f32() * 1000.0);
+            }
         }
     }
 
@@ -266,10 +314,10 @@ impl Porthole {
             // It isn't on the desk yet, but its first picture can already have the right size.
             l.want = Some(state).filter(|s| matches!(s, State::Maximized | State::Fullscreen));
             let bar = if l.decorated { BAR } else { 0.0 };
-            let (room, a, b) = (self.desk.view.size, self.desk.to_space(0.0, 0.0), self.desk.to_space(self.desk.screen.0, self.desk.screen.1));
+            let (room, whole) = (self.desk.view.size, self.desk.whole());
             t.with_pending_state(|s| {
                 s.size = match state {
-                    State::Fullscreen => Some(((b.0 - a.0).round() as i32, (b.1 - a.1).round() as i32).into()),
+                    State::Fullscreen => Some(whole.into()),
                     State::Maximized => Some((room.0.round() as i32, (room.1 - bar).round() as i32).into()),
                     _ => None,
                 };
@@ -298,22 +346,29 @@ impl CompositorHandler for Porthole {
     /// doesn't hold up everything else.
     fn new_surface(&mut self, surface: &WlSurface) {
         add_pre_commit_hook::<Self, _>(surface, |p, _, surface| {
-            let frame = with_states(surface, |s| match &s.cached_state.get::<SurfaceAttributes>().pending().buffer {
-                Some(BufferAssignment::NewBuffer(b)) => get_dmabuf(b).cloned().ok(),
-                _ => None,
+            let (frame, sync) = with_states(surface, |s| {
+                let frame = match &s.cached_state.get::<SurfaceAttributes>().pending().buffer {
+                    Some(BufferAssignment::NewBuffer(b)) => get_dmabuf(b).cloned().ok(),
+                    _ => None,
+                };
+                (frame, s.cached_state.get::<DrmSyncobjCachedState>().pending().acquire_point.clone())
             });
-            // There is nothing to wait for if it is finished already.
-            if let Some(client) = surface.client()
-                && let Some((blocker, source)) = frame.and_then(|f| f.generate_blocker(Interest::READ).ok())
-            {
-                let added = p.handle.insert_source(source, move |_, _, p| {
-                    let dh = p.display.clone();
-                    p.client_compositor_state(&client).blocker_cleared(p, &dh);
-                    Ok(())
-                });
-                if added.is_ok() {
+            let (Some(client), Some(frame)) = (surface.client(), frame) else { return };
+            let cleared = move |p: &mut Self| {
+                let dh = p.display.clone();
+                p.client_compositor_state(&client).blocker_cleared(p, &dh);
+                Ok(())
+            };
+            // What the app says counts. If it says nothing, the driver knows, and has nothing to wait for if it is
+            // finished already.
+            if let Some(Ok((blocker, source))) = sync.map(|s| s.generate_blocker()) {
+                if p.handle.insert_source(source, move |_, _, p| cleared(p)).is_ok() {
                     add_blocker(surface, blocker);
                 }
+            } else if let Ok((blocker, source)) = frame.generate_blocker(Interest::READ)
+                && p.handle.insert_source(source, move |_, _, p| cleared(p)).is_ok()
+            {
+                add_blocker(surface, blocker);
             }
         });
     }
@@ -331,6 +386,7 @@ impl CompositorHandler for Porthole {
                 if root == *surface {
                     self.toplevel_commit(id, surface);
                 }
+                self.came(id);
             }
         }
         self.wl.popups.commit(surface);
@@ -363,6 +419,12 @@ impl DmabufHandler for Porthole {
         } else {
             n.failed();
         }
+    }
+}
+
+impl DrmSyncobjHandler for Porthole {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.wl.syncobj.as_mut()
     }
 }
 
@@ -436,7 +498,15 @@ impl PointerConstraintsHandler for Porthole {
         }
     }
 
-    fn cursor_position_hint(&mut self, _: &WlSurface, _: &PointerHandle<Self>, _: Point<f64, Logical>) {}
+    /// A game that holds the pointer says where it will be afterwards.
+    fn cursor_position_hint(&mut self, s: &WlSurface, pointer: &PointerHandle<Self>, hint: Point<f64, Logical>) {
+        let active = with_pointer_constraint(s, pointer, |c| c.is_some_and(|c| c.is_active()));
+        if active && let Some((o, k)) = self.origin(s) {
+            self.at = self.inside((o.0 + hint.x * k, o.1 + hint.y * k));
+            pointer.set_location((self.at.0 / k, self.at.1 / k).into());
+            self.told = Some((s.clone(), hint));
+        }
+    }
 }
 
 impl XdgShellHandler for Porthole {
@@ -447,7 +517,7 @@ impl XdgShellHandler for Porthole {
     fn new_toplevel(&mut self, t: ToplevelSurface) {
         let run = self.display.get_client(t.wl_surface().id()).ok().and_then(|c| c.get_data::<ClientState>().map(|d| d.run)).unwrap_or(0);
         self.next_local += 1;
-        let l = Local { window: Window::new_wayland_window(t), run, title: String::new(), open: false, decorated: false, sent: None, want: None };
+        let l = Local { window: Window::new_wayland_window(t), run, title: String::new(), open: false, decorated: false, sent: None, want: None, covers: None };
         self.locals.insert(self.next_local, l);
     }
 
@@ -577,6 +647,7 @@ impl Porthole {
 delegate_compositor!(Porthole);
 delegate_shm!(Porthole);
 delegate_dmabuf!(Porthole);
+delegate_drm_syncobj!(Porthole);
 delegate_seat!(Porthole);
 delegate_data_device!(Porthole);
 delegate_primary_selection!(Porthole);

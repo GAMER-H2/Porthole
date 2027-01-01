@@ -67,7 +67,7 @@ impl Backend for Nested {
         let Some(d) = damage else { return Ok(false) };
         self.backend.window().set_cursor_visible(false);
         self.backend.submit(Some(&if d.is_empty() { vec![Rectangle::from_size(size)] } else { d }))?;
-        p.later(super::FRAME);
+        p.later(p.period());
         Ok(true)
     }
 }

@@ -17,8 +17,8 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode,
-            compositor::{DrmCompositor, FrameFlags},
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, VrrSupport,
+            compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement},
             exporter::gbm::GbmFramebufferExporter,
         },
         egl::{EGLContext, EGLDevice, EGLDisplay},
@@ -66,6 +66,10 @@ struct Screen {
     /// It was unplugged, or never drawn to.
     lost: bool,
     active: bool,
+    /// The monitor can wait for a picture, if that is not too long.
+    waits: bool,
+    /// The last frame was a buffer of an app, and not a copy.
+    direct: bool,
 }
 
 struct Drm {
@@ -157,7 +161,7 @@ impl Screen {
             Kind::Gl(_, x) => drop(x.take()),
             Kind::Soft(_, x) => drop(x.take()),
         }
-        self.lost = true;
+        (self.lost, self.waits, self.direct) = (true, false, false);
         self.output.change_current_state(Some(m.into()), None, None, None);
         let all = self.drm.resource_handles()?;
         let mut crtcs = c.encoders().iter().filter_map(|e| self.drm.get_encoder(*e).ok()).flat_map(|e| all.filter_crtcs(e.possible_crtcs())).collect::<Vec<crtc::Handle>>();
@@ -167,6 +171,11 @@ impl Screen {
             match self.attach_to(crtc, c, m) {
                 Ok(()) => {
                     (self.now, self.lost) = ((c.handle(), m), false);
+                    self.waits = match &self.kind {
+                        Kind::Gl(_, Some(x)) => matches!(x.vrr_supported(c.handle()), Ok(VrrSupport::Supported)) && std::env::var("PORTHOLE_VRR").as_deref() != Ok("0"),
+                        _ => false,
+                    };
+                    tracing::info!("{} {} variable refresh rate", id(c), if self.waits { "has a" } else { "has no" });
                     return Ok(());
                 }
                 Err(e) => last = e,
@@ -222,7 +231,7 @@ pub fn new(handle: &LoopHandle<'static, Porthole>) -> Result<(Box<dyn Backend>, 
             Kind::Soft(Box::new(PixmanRenderer::new()?), None)
         }
     };
-    let mut s = Screen { kind, drm, gbm, fd: fd.clone(), output: output.clone(), now: (first.handle(), m), lost: true, active: true };
+    let mut s = Screen { kind, drm, gbm, fd: fd.clone(), output: output.clone(), now: (first.handle(), m), lost: true, active: true, waits: false, direct: false };
     s.attach(&first, m)?;
     tracing::info!("{} at {}x{}, {:.2} Hz, on {}", id(&first), at.w, at.h, at.rate as f32 / 1000.0, path.display());
     let screen = Rc::new(RefCell::new(s));
@@ -313,6 +322,7 @@ pub fn new(handle: &LoopHandle<'static, Porthole>) -> Result<(Box<dyn Backend>, 
             let node = DrmNode::from_file(&fd)?;
             let feedback = DmabufFeedbackBuilder::new(node.dev_id(), r.dmabuf_formats()).build()?;
             p.wl.dmabuf.create_global_with_default_feedback::<Porthole>(&p.display, &feedback);
+            p.wl.syncs(&p.display, fd.clone());
         }
         Ok(())
     });
@@ -326,17 +336,35 @@ impl Backend for Drm {
             return Ok(false);
         }
         let now = Instant::now();
+        let s = &mut *s;
+        // Only for a game on its own. Elsewhere the screen would slow down whenever little happens.
+        let vrr = s.waits && p.alone();
+        if let Kind::Gl(_, Some(c)) = &mut s.kind
+            && c.vrr_enabled() != vrr
+            && let Err(e) = c.use_vrr(vrr)
+        {
+            tracing::warn!("no variable refresh rate: {e}");
+            s.waits = false;
+        }
+        // No other planes: when an app leaves one, what is below shows for a moment, and that is an older picture.
+        let mut flags = FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
+        flags.set(FrameFlags::SKIP_CURSOR_ONLY_UPDATES, vrr && s.waits);
+        let direct;
         // Copies the picture's error text out, because the two renderers have different ones.
         macro_rules! draw {
             ($r:expr, $c:expr) => {{
                 let e = p.elements($r.as_mut(), &mut self.pics, now, true);
-                let f = $c.render_frame($r.as_mut(), &e, BACK, FrameFlags::DEFAULT).map_err(|e| anyhow!("{e}"))?;
+                let f = $c.render_frame($r.as_mut(), &e, BACK, flags).map_err(|e| anyhow!("{e}"))?;
                 if f.is_empty {
                     return Ok(false);
                 }
-                if let smithay::backend::drm::compositor::PrimaryPlaneElement::Swapchain(s) = &f.primary_element {
-                    let _ = s.sync.wait();
-                }
+                direct = match &f.primary_element {
+                    PrimaryPlaneElement::Swapchain(s) => {
+                        let _ = s.sync.wait();
+                        false
+                    }
+                    PrimaryPlaneElement::Element(_) => true,
+                };
                 drop(f);
                 $c.queue_frame(()).map_err(|e| anyhow!("{e}"))?;
             }};
@@ -346,7 +374,13 @@ impl Backend for Drm {
             Kind::Soft(r, Some(c)) => draw!(r, c),
             _ => return Ok(false),
         }
+        s.direct = direct;
         Ok(true)
+    }
+
+    fn how(&self) -> (bool, bool) {
+        let s = self.screen.borrow();
+        (matches!(&s.kind, Kind::Gl(_, Some(c)) if c.vrr_enabled()), s.direct)
     }
 
     fn show(&mut self, want: &Display) -> Result<Option<Shown>> {

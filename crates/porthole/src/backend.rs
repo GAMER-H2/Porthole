@@ -64,6 +64,11 @@ pub trait Backend {
 
     /// Goes to another virtual terminal.
     fn switch(&mut self, _: i32) {}
+
+    /// Whether the screen waits for the window in front, and whether that is shown without a copy.
+    fn how(&self) -> (bool, bool) {
+        (false, false)
+    }
 }
 
 pub struct Shown {
@@ -84,7 +89,8 @@ fn readable(pixels: u32, mm: u32) -> f32 {
     ((per_inch / 110.0 * 4.0).round() / 4.0).clamp(1.0, 3.0)
 }
 
-const FRAME: Duration = Duration::from_micros(16_667);
+/// At most so often is looked for something new to show.
+const PAUSE: Duration = Duration::from_millis(1);
 
 pub fn output(size: (u32, u32), name: &str, mm: (i32, i32), refresh: i32) -> Output {
     let o = Output::new(name.into(), PhysicalProperties { size: mm.into(), subpixel: Subpixel::Unknown, make: "Porthole".into(), model: name.into() });
@@ -99,8 +105,8 @@ pub fn run(o: Options) -> Result<()> {
     let display: Display<Porthole> = Display::new()?;
     let handle = events.handle();
     let (dh, backend, out, start): (_, Box<dyn Backend>, _, Box<dyn FnOnce(&mut Porthole) -> Result<()>>) = match o.mode {
-        crate::Mode::Headless(w, h) => {
-            let (b, out, start) = headless::new(w, h, o.gpu.as_deref())?;
+        crate::Mode::Headless(w, h, rate) => {
+            let (b, out, start) = headless::new((w, h, rate), o.gpu.as_deref())?;
             (display.handle(), Box::new(b), out, start)
         }
         crate::Mode::Nested => {
@@ -143,13 +149,17 @@ pub fn run(o: Options) -> Result<()> {
         dim: Default::default(),
         clicks: (now, (0.0, 0.0), 0),
         chosen: None,
+        overlay: (12.0, 12.0),
         super_alone: false,
         repeat: None,
         clipboard: None,
         shots: vec![],
         stats: Stats::default(),
+        watch: None,
         dirty: true,
         busy: false,
+        idle: false,
+        told: None,
         stopping: false,
         backend: Some(backend),
         choice: Choice::default(),
@@ -165,11 +175,12 @@ pub fn run(o: Options) -> Result<()> {
     while !p.stopping {
         events.dispatch(wait, &mut p)?;
         p.drop_broken();
+        p.pace();
         p.wl.popups.cleanup();
         if p.dirty && !p.busy {
             p.next_frame();
         }
-        wait = p.server.flush().then_some(Duration::from_millis(4));
+        wait = p.server.flush().then_some(Duration::from_millis(4)).or(p.watch.is_some().then_some(Duration::from_millis(200)));
         p.display.flush_clients()?;
     }
     let _ = std::fs::remove_file(&o.socket);
@@ -230,17 +241,39 @@ impl Porthole {
         let mut b = self.backend.take().expect("put back after every frame");
         let drawn = b.draw(self);
         self.backend = Some(b);
-        self.dirty |= more;
         self.busy = true;
         match drawn {
             Ok(true) => {
+                self.dirty |= more;
                 self.stats.frames += 1;
-                self.stats.draw.push(now.elapsed().as_secs_f32() * 1000.0);
+                let ms = |t: Instant| t.elapsed().as_secs_f32() * 1000.0;
+                self.stats.draw.push(ms(now));
+                let wait = self.stats.came.take().map(ms);
+                self.stats.waits.extend(wait);
+                if let Some(w) = &mut self.watch {
+                    w.shown += 1;
+                    w.worst[1] = w.worst[1].max(wait.unwrap_or(0.0));
+                    w.worst[2] = w.worst[2].max(ms(now));
+                }
                 if let Some(i) = self.stats.input.take() {
                     self.stats.input_to_frame.push(i.elapsed().as_secs_f32() * 1000.0);
                 }
             }
-            Ok(false) => self.later(FRAME),
+            Ok(false) => {
+                // What changed can't be seen, such as a hidden pointer. A picture that comes right after it must not
+                // wait for anything, or games would be shown at uneven times.
+                self.stats.came = None;
+                self.after(PAUSE, |p| p.busy = false);
+                if !std::mem::replace(&mut self.idle, true) {
+                    self.after(self.period(), |p| {
+                        p.idle = false;
+                        p.shown();
+                    });
+                }
+                if more {
+                    self.after(self.period(), |p| p.dirty = true);
+                }
+            }
             Err(e) => {
                 tracing::warn!("no frame: {e:#}");
                 self.dirty = true;
@@ -258,17 +291,59 @@ impl Porthole {
         }
     }
 
-    /// Nothing went to the screen, but whoever waits for a frame should still get one.
-    pub fn later(&mut self, d: Duration) {
-        let _ = self.handle.insert_source(Timer::from_duration(d), |_, _, p| {
-            p.presented();
+    fn after(&self, d: Duration, mut f: impl FnMut(&mut Self) + 'static) {
+        let _ = self.handle.insert_source(Timer::from_duration(d), move |_, _, p| {
+            f(p);
             TimeoutAction::Drop
         });
+    }
+
+    /// Time between two frames of the screen.
+    pub fn period(&self) -> Duration {
+        Duration::from_secs_f64(1000.0 / self.rate() as f64)
+    }
+
+    fn rate(&self) -> u32 {
+        self.wl.output.current_mode().map_or(60_000, |m| m.refresh.max(1000) as u32)
+    }
+
+    /// The frame will be on the screen after this time.
+    pub fn later(&mut self, d: Duration) {
+        self.after(d, |p| p.presented());
     }
 
     /// The last frame is on the screen, and there is room for another.
     pub fn presented(&mut self) {
         self.busy = false;
+        self.shown();
+    }
+
+    /// Says how fast everything is, if it is time and someone wants to know.
+    fn pace(&mut self) {
+        let Some(w) = &mut self.watch else { return };
+        let Some(t) = w.since.map(|s| s.elapsed().as_secs_f32()) else { return w.since = Some(Instant::now()) };
+        if t < 1.0 {
+            return;
+        }
+        // A window that has stopped has no later picture to measure from.
+        let still = w.last.map_or(0.0, |l| l.elapsed().as_secs_f32() * 1000.0);
+        let w = std::mem::replace(w, crate::state::Watch { since: Some(Instant::now()), last: w.last, ..Default::default() });
+        let local = self.desk.order().first().is_some_and(|w| matches!(w.kind, porthole_ipc::WinKind::Local(_)));
+        let (vrr, direct) = self.backend.as_ref().map_or((false, false), |b| b.how());
+        let pace = porthole_ipc::Pace {
+            shown: w.shown as f32 / t,
+            drawn: local.then_some(w.drawn as f32 / t),
+            gap: if local { w.worst[0].max(still.min(t * 1000.0)) } else { 0.0 },
+            wait: w.worst[1],
+            draw: w.worst[2],
+            rate: self.rate(),
+            vrr,
+            direct,
+        };
+        self.tell(Event::Pace(pace));
+    }
+
+    fn shown(&mut self) {
         self.send_frames();
         self.tell_frozen_shown();
     }

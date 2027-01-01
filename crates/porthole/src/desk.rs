@@ -88,6 +88,12 @@ impl Desk {
         }
     }
 
+    /// Units of the space that fill the screen.
+    pub fn whole(&self) -> (i32, i32) {
+        let (a, b) = (self.to_space(0.0, 0.0), self.to_space(self.screen.0, self.screen.1));
+        ((b.0 - a.0).round() as i32, (b.1 - a.1).round() as i32)
+    }
+
     pub fn get(&self, id: u64) -> Option<&Win> {
         self.view.windows.iter().find(|w| w.id == id)
     }
@@ -95,7 +101,7 @@ impl Desk {
     /// Visible windows, nearest first.
     pub fn order(&self) -> Vec<&Win> {
         let mut v: Vec<_> = self.view.windows.iter().filter(|w| w.state != State::Minimized).collect();
-        v.sort_by_key(|w| std::cmp::Reverse((w.state == State::Fullscreen, w.z, w.id)));
+        v.sort_by_key(|w| std::cmp::Reverse((w.z, w.id)));
         v
     }
 

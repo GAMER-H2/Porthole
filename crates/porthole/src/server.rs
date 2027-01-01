@@ -172,7 +172,7 @@ impl Porthole {
                     FromSurface::Copy(text) => self.copy(text),
                     FromSurface::Shell { command, arg } => {
                         use porthole_ipc::Target::*;
-                        if matches!(s.target, Panel | Launcher | Notices) {
+                        if matches!(s.target, Panel | Launcher | Notices | Overlay) {
                             self.shell(&command, &arg);
                         }
                     }

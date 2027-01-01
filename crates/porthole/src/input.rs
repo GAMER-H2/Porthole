@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use porthole_ipc::{Button, Cursor, Event, Pointer, Rect, State, Target, ToSurface, Volume, WinKind};
 use smithay::{
+    backend::renderer::utils::with_renderer_surface_state,
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event as _, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent,
         PointerButtonEvent, PointerMotionEvent,
@@ -15,10 +16,10 @@ use smithay::{
     },
     reexports::{
         calloop::timer::{TimeoutAction, Timer},
-        wayland_server::{protocol::wl_surface::WlSurface},
+        wayland_server::protocol::wl_surface::WlSurface,
     },
     utils::{Logical, Point, SERIAL_COUNTER},
-    wayland::pointer_constraints::with_pointer_constraint,
+    wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint},
 };
 
 use crate::{
@@ -48,6 +49,7 @@ enum Act {
     Native { key: String, text: String, ctrl: bool, shift: bool, alt: bool },
     Launcher,
     Close,
+    Fullscreen,
     Next,
     Space { back: bool },
     Volume(Volume),
@@ -105,7 +107,7 @@ impl Porthole {
         if self.frozen.is_some() {
             return inside(Target::Recovery, false).unwrap_or(Hit::Nothing);
         }
-        if let Some(h) = inside(Target::Notices, true).or_else(|| inside(Target::Launcher, false)) {
+        if let Some(h) = inside(Target::Overlay, true).or_else(|| inside(Target::Notices, true)).or_else(|| inside(Target::Launcher, false)) {
             return h;
         }
         let (order, k) = (self.desk.order(), self.desk.zoom());
@@ -117,7 +119,7 @@ impl Porthole {
                 return Hit::Wayland(w.id, s, at);
             }
         }
-        if order.first().is_none_or(|w| w.state != State::Fullscreen)
+        if self.has_panel()
             && let Some(h) = inside(Target::Panel, false)
         {
             return h;
@@ -164,23 +166,56 @@ impl Porthole {
     /// The pointer moved. `rel` is the motion itself, before and after acceleration, for games.
     pub fn moved_to(&mut self, to: (f64, f64), rel: Option<((f64, f64), (f64, f64), u64)>, time: u32) {
         let pointer = self.wl.seat.get_pointer().expect("made with the seat");
-        let mut locked = false;
+        let (mut locked, mut to) = (false, self.inside(to));
         if let (Some(f), true) = (pointer.current_focus(), self.frozen.is_none()) {
             if let Some((d, raw, utime)) = rel {
                 let e = RelativeMotionEvent { delta: d.into(), delta_unaccel: raw.into(), utime };
                 pointer.relative_motion(self, None, &e);
             }
             with_pointer_constraint(&f, &pointer, |c| {
-                locked = c.is_some_and(|c| c.is_active() && matches!(&*c, smithay::wayland::pointer_constraints::PointerConstraint::Locked(_)));
+                locked = c.is_some_and(|c| c.is_active() && matches!(&*c, PointerConstraint::Locked(_)));
             });
+            if !locked {
+                to = self.confined(&f, to);
+            }
         }
         if locked {
             return pointer.frame(self);
         }
-        let (w, h) = self.desk.screen;
-        self.at = (to.0.clamp(0.0, w as f64 - 1.0), to.1.clamp(0.0, h as f64 - 1.0));
+        self.at = to;
         self.noticed();
         self.motion(Some(time));
+    }
+
+    /// The nearest place on the screen.
+    pub fn inside(&self, to: (f64, f64)) -> (f64, f64) {
+        let (w, h) = self.desk.screen;
+        (to.0.clamp(0.0, w as f64 - 1.0), to.1.clamp(0.0, h as f64 - 1.0))
+    }
+
+    /// Where a Wayland surface begins on the screen, and pixels per unit of it. Only for the one under the pointer.
+    pub fn origin(&self, s: &WlSurface) -> Option<((f64, f64), f64)> {
+        let (told, at) = self.told.as_ref()?;
+        let k = self.desk.zoom() as f64;
+        (told == s).then(|| ((self.at.0 - at.x * k, self.at.1 - at.y * k), k))
+    }
+
+    /// Keeps the pointer where an app wants it to stay, such as in the window of a game.
+    fn confined(&self, s: &WlSurface, to: (f64, f64)) -> (f64, f64) {
+        let Some((o, k)) = self.origin(s) else { return to };
+        let pointer = self.wl.seat.get_pointer().expect("made with the seat");
+        let region = with_pointer_constraint(s, &pointer, |c| match c.as_deref() {
+            Some(PointerConstraint::Confined(r)) if c.as_ref().is_some_and(|c| c.is_active()) => Some(r.region().cloned()),
+            _ => None,
+        });
+        let Some(region) = region else { return to };
+        let Some(size) = with_renderer_surface_state(s, |s| s.surface_size()).flatten() else { return to };
+        // Its last pixel is still inside.
+        let fit = |v: f64, o: f64, size: i32| v.clamp(o, (o + size as f64 * k - 1.0).max(o));
+        let all = (fit(to.0, o.0, size.w), fit(to.1, o.1, size.h));
+        let ok = |p: (f64, f64)| region.as_ref().is_none_or(|r| r.contains((((p.0 - o.0) / k).floor() as i32, ((p.1 - o.1) / k).floor() as i32)));
+        // Along the edge of a region with another shape, as far as it goes.
+        [all, (all.0, self.at.1), (self.at.0, all.1)].into_iter().find(|p| ok(*p)).unwrap_or(self.at)
     }
 
     /// Works out what the pointer is on, after it or something below it has moved.
@@ -211,6 +246,11 @@ impl Porthole {
                 let k = self.desk.zoom();
                 self.put(window, self.desk.resized(start, edges, (x - from.0) / k, (y - from.1) / k));
                 self.arrange();
+            }
+            Some(Drag::Overlay { from, start }) => {
+                let k = self.desk.scale;
+                self.overlay = (start.0 + (x - from.0) / k, start.1 + (y - from.1) / k);
+                self.dirty = true;
             }
             Some(Drag::Surface(id)) if self.surfaces.contains_key(&id) => {
                 let (r, k, _) = self.place(id);
@@ -261,6 +301,17 @@ impl Porthole {
             _ => None,
         };
         let surface = focus.as_ref().map(|f| f.0.clone());
+        let told = focus.as_ref().map(|(s, o)| (s.clone(), location - *o));
+        if let Some(s) = &surface {
+            let here = pointer.current_focus().as_ref() == Some(s);
+            let held = here
+                && with_pointer_constraint(s, &pointer, |c| c.is_some_and(|c| c.is_active() && matches!(&*c, PointerConstraint::Locked(_))));
+            // Nothing has moved for a game that holds the pointer, and it would take this for a jump.
+            if held || here && self.told == told {
+                return;
+            }
+        }
+        self.told = told;
         pointer.motion(self, focus, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
         pointer.frame(self);
         if let Some(s) = surface {
@@ -357,6 +408,10 @@ impl Porthole {
     }
 
     fn release(&mut self, b: Button, x: f32, y: f32, time: u32) {
+        // It still has to hear that the button went up.
+        if let (Some(Drag::Overlay { .. }), Some((id, _))) = (self.drag, self.surface(Target::Overlay)) {
+            self.drag = Some(Drag::Surface(id));
+        }
         match self.drag.take() {
             Some(Drag::Surface(id)) if self.surfaces.contains_key(&id) => {
                 let (r, k, _) = self.place(id);
@@ -521,6 +576,7 @@ impl Porthole {
                     Keysym::XF86_AudioRaiseVolume => return FilterResult::Intercept(Act::Volume(Volume::Up)),
                     Keysym::XF86_AudioLowerVolume => return FilterResult::Intercept(Act::Volume(Volume::Down)),
                     Keysym::XF86_AudioMute => return FilterResult::Intercept(Act::Volume(Volume::Mute)),
+                    Keysym::f if m.logo => return FilterResult::Intercept(Act::Fullscreen),
                     Keysym::F4 if m.alt => return FilterResult::Intercept(Act::Close),
                     Keysym::Tab if m.alt => return FilterResult::Intercept(Act::Next),
                     _ => {}
@@ -563,6 +619,12 @@ impl Porthole {
             Some(Act::Close) => {
                 if let Some(window) = self.focused_window() {
                     self.tell(Event::Close { window });
+                }
+            }
+            Some(Act::Fullscreen) => {
+                if let Some(w) = self.focused_window().and_then(|id| self.desk.get(id)) {
+                    let (id, full) = (w.id, w.state == State::Fullscreen);
+                    self.set_state(id, if full { State::Normal } else { State::Fullscreen });
                 }
             }
             Some(Act::Next) => {

@@ -27,7 +27,7 @@ cargo install --locked --git https://github.com/GAMER-H2/porthole porthole
 | `porthole` | Use the screen of this PC, or a window if a desktop is already running |
 | `porthole --drm` | Use the screen and input devices of this PC |
 | `porthole --nested` | Open a window on a running desktop (untested) |
-| `porthole --headless 1280x720` | Draw without a screen, for tests. With `--gpu /dev/dri/renderD128`, apps can use that graphics card |
+| `porthole --headless 1280x720` | Draw without a screen, for tests. `1280x720@144` sets the rate. With `--gpu /dev/dri/renderD128`, apps can use that graphics card |
 | `porthole --scale 1.5` | Size of everything. Otherwise it follows from the size of the screen |
 
 | Key | What it does |
@@ -36,6 +36,7 @@ cargo install --locked --git https://github.com/GAMER-H2/porthole porthole
 | Super + ← → | Next space |
 | Alt + Tab | Next window |
 | Alt + F4 | Close the window |
+| Super + F | Full screen, and back |
 | Volume keys | Passed on to Hotdesk |
 | Ctrl + Alt + F1 to F12 | Another console |
 
@@ -43,13 +44,13 @@ cargo install --locked --git https://github.com/GAMER-H2/porthole porthole
 
 - Moving, resizing and scrolling happen on this PC and never wait for the server.
 - A window that covers the screen is handed to the display hardware without a copy, if the
-  hardware can. Whether it does hasn't been checked on a real screen.
+  hardware can. If the screen supports it, it then also waits for each of the game's frames (VRR, off with
+  `PORTHOLE_VRR=0`). Neither has been checked on a real screen.
 - A game's frame is shown once the graphics card has finished it, so a slow game doesn't slow down the rest.
 - X11 apps work through [xwayland-satellite](https://github.com/Supreeeme/xwayland-satellite).
 - It uses one screen at a time. When that is unplugged, it goes on with another.
 - The keyboard layout comes from the `XKB_DEFAULT_*` variables.
-- Not there yet: a desktop across several screens, variable refresh rate, explicit sync,
-  touch, and screen sharing.
+- Not there yet: a desktop across several screens, touch, and screen sharing.
 - `ui-host` programs talk to it over a private socket with shared memory. The messages are in
   [crates/ipc](crates/ipc/src/lib.rs).
 

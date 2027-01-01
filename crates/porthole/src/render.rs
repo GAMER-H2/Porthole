@@ -115,10 +115,11 @@ impl Porthole {
             let all = Rect::new(0.0, 0.0, self.desk.screen.0, self.desk.screen.1);
             out.push(solid(&self.dim, all, [0.03, 0.02, 0.04, 0.62]));
         }
+        self.shell_elements(Target::Overlay, r, now, &mut out);
         self.shell_elements(Target::Notices, r, now, &mut out);
         self.shell_elements(Target::Launcher, r, now, &mut out);
         let order = self.desk.order();
-        let mut panel = order.first().is_none_or(|w| w.state != State::Fullscreen);
+        let mut panel = self.has_panel();
         if panel {
             self.shell_elements(Target::Panel, r, now, &mut out);
         }

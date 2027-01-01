@@ -1,4 +1,4 @@
-//! Draws into memory, sixty times a second at most, for tests. With a graphics card, apps can use that as on a real screen.
+//! Draws into memory, as often as a real screen would, for tests. With a graphics card, apps can use that as on a real screen.
 
 use std::{fs::File, path::Path, time::Instant};
 
@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use smithay::{
     backend::{
         allocator::{Fourcc, dmabuf::Dmabuf, gbm::GbmDevice},
-        drm::DrmNode,
+        drm::{DrmDeviceFd, DrmNode},
         egl::{EGLContext, EGLDisplay},
         renderer::{
             Bind, ExportMem, ImportDma, Offscreen,
@@ -17,13 +17,13 @@ use smithay::{
     },
     output::Output,
     reexports::pixman::Image,
-    utils::{Buffer, Rectangle, Size, Transform},
+    utils::{Buffer, DeviceFd, Rectangle, Size, Transform},
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
 
 use porthole_ipc::{Display, Mode, Monitor};
 
-use super::{Backend, FRAME, Shown};
+use super::{Backend, Shown};
 use crate::{
     render::{BACK, Pictures},
     state::Porthole,
@@ -46,8 +46,8 @@ pub struct Headless {
 pub type Start = Box<dyn FnOnce(&mut Porthole) -> Result<()>>;
 
 /// `gpu` is a render node, such as `/dev/dri/renderD128`.
-pub fn new(w: u32, h: u32, gpu: Option<&Path>) -> Result<(Headless, Output, Start)> {
-    let output = super::output((w, h), "headless", (0, 0), 60_000);
+pub fn new((w, h, rate): (u32, u32, u32), gpu: Option<&Path>) -> Result<(Headless, Output, Start)> {
+    let output = super::output((w, h), "headless", (0, 0), rate as i32);
     let size = Size::<i32, Buffer>::from((w as i32, h as i32));
     let mut start: Start = Box::new(|_| Ok(()));
     let kind = match gpu {
@@ -59,18 +59,20 @@ pub fn new(w: u32, h: u32, gpu: Option<&Path>) -> Result<(Headless, Output, Star
         Some(at) => {
             let file = File::options().read(true).write(true).open(at).with_context(|| format!("opening {}", at.display()))?;
             let node = DrmNode::from_file(&file)?;
+            let fd = DrmDeviceFd::new(DeviceFd::from(std::os::fd::OwnedFd::from(file.try_clone()?)));
             let mut r = unsafe { GlesRenderer::new(EGLContext::new(&EGLDisplay::new(GbmDevice::new(file)?)?)?)? };
             let image = r.create_buffer(Fourcc::Abgr8888, size)?;
             let feedback = DmabufFeedbackBuilder::new(node.dev_id(), r.dmabuf_formats()).build()?;
             start = Box::new(move |p| {
                 p.wl.dmabuf.create_global_with_default_feedback::<Porthole>(&p.display, &feedback);
+                p.wl.syncs(&p.display, fd);
                 Ok(())
             });
             Kind::Gl(Box::new(r), image)
         }
     };
     // Something to choose from, for tests.
-    let modes = vec![Mode { w, h, rate: 60_000 }, Mode { w: 1024, h: 640, rate: 75_000 }];
+    let modes = vec![Mode { w, h, rate }, Mode { w: 1024, h: 640, rate: 75_000 }];
     Ok((Headless { kind, damage: OutputDamageTracker::from_output(&output), pics: Pictures::default(), last: Instant::now(), output: output.clone(), modes }, output, start))
 }
 
@@ -92,7 +94,7 @@ impl Backend for Headless {
             return Ok(false);
         }
         // The next turn of an imaginary screen.
-        let next = FRAME.saturating_sub(now - self.last);
+        let next = p.period().saturating_sub(now - self.last);
         self.last = now + next;
         p.later(next);
         Ok(true)
